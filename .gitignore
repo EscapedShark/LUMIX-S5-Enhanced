@@ -1,0 +1,8 @@
+# 构建产物与本机环境
+/build/
+/.venv/
+__pycache__/
+*.pyc
+.DS_Store
+monitor/S5Monitor.xcodeproj/project.xcworkspace/
+xcuserdata/

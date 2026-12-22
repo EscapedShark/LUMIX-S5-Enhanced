@@ -1,0 +1,482 @@
+"""首次安装：短帧协议、状态判断、解锁和安装卡。"""
+import hashlib
+import json
+import io
+import struct
+import tempfile
+import unittest
+import zlib
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc
+from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_A15
+
+from tools import card, cli, install, rescue, service, stock
+
+
+def base_identity(variant=2, abi=4, version=0x010101, loader_size=0x870,
+                  loader_crc=0x280DA92F, caps=0xF) -> bytes:
+    head = struct.pack("<8I", 0x56423553, abi, version, variant, caps,
+                       loader_size, loader_crc, 0) + b"AIO-v1.1.1-BETA".ljust(24, b"\0")
+    return head + struct.pack("<2I", zlib.crc32(head) & 0xFFFFFFFF, 0)
+
+
+def put_words(memory, address, raw):
+    for offset in range(0, len(raw), 2):
+        memory[address + offset] = int.from_bytes(raw[offset:offset + 2], "little")
+
+
+class FakeLink:
+    """足够 install.py 使用的内存相机。写操作也记录在这里，便于检查顺序和次数。"""
+
+    def __init__(self):
+        self.memory = {
+            0x868C704A: 0x8B40,
+            0x866924F2: 0x4A4D,
+            service.MENU_INSTRUCTION_ADDR: 0x2102,
+            service.ADDR_SIG_BYPASS: 0,
+            service.ADDR_VER_SKIP: 0,
+            service.ADDR_MENU_STATE: 0x0002,
+            0x870F8000: 0xFFFF,
+        }
+        for address in service.VER_FIELDS:
+            self.memory[address] = 0x0290
+        for _name, address, mask, _target, _label in service.USB_LOCK_GATES:
+            self.memory[address] = mask
+        self.writes = []
+        self.stuck = set()
+
+    def read16(self, address):
+        return self.memory.get(address, 0)
+
+    def read_identify_ascii(self):
+        return "MC801"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def write_u16_rmw(self, address, mask, target):
+        if address not in service.WRITABLE_ADDRESSES:
+            raise service.CameraError("测试里也不允许写白名单外的地址")
+        old = self.read16(address)
+        value = (old & (~mask & 0xFFFF)) | (target & mask)
+        if old != value:
+            self.writes.append((address, value))
+            if address not in self.stuck:
+                self.memory[address] = value
+        readback = self.read16(address)
+        if (readback & mask) != (value & mask):
+            raise service.CameraError("回读不符")
+        return old, readback
+
+
+class Frames(unittest.TestCase):
+    class Transport(service.Link):
+        def __init__(self, answer):
+            self.controls = []
+            self.sent = []
+            self.incoming = [b"\x08" + bytes(63), answer.ljust(64, b"\0")]
+
+        def _control(self, index):
+            self.controls.append(index)
+
+        def _bulk(self, endpoint, data, size):
+            if endpoint == service.EP_OUT:
+                self.sent.append(bytes(data))
+                return bytes(data)
+            return self.incoming.pop(0)
+
+    def test_short_frames_have_the_verified_layout(self):
+        read = service.build_0x9b(0x8631801A)
+        self.assertEqual(len(read), 16)
+        self.assertEqual(read[:8], bytes.fromhex("0800ff9b1a803186"))
+        self.assertEqual(read[14], sum(read[1:14]) & 255)
+        self.assertEqual(read[15], 0)
+        write = service.build_0x9c(0x8631801A, 1)
+        self.assertEqual(len(write), 16)
+        self.assertEqual(write[:10], bytes.fromhex("0800ff9c1a8031860100"))
+        self.assertEqual(write[14], sum(write[1:14]) & 255)
+        identify = service.build_0x38(0x3F80)
+        self.assertEqual(identify.hex(), "0800ff38803f20000000000000001600")
+
+    def test_short_frames_reject_bad_inputs(self):
+        for address in (0x8631801B, -2):
+            self.assertRaises(ValueError, service.build_0x9b, address)
+        self.assertRaises(ValueError, service.build_0x9c, 0x8631801A, 0x10000)
+        good = bytearray(service.build_0x9b(0x8631801A))
+        good[14] ^= 1
+        self.assertRaises(service.CameraError, service.check_reply, service.build_0x9b(0x8631801A), good)
+        self.assertRaises(service.CameraError, service.check_reply, service.build_0x9b(0x8631801A), b"\0" * 15)
+
+    def test_read16_uses_the_service_handshake_and_parses_the_value(self):
+        reply = bytearray(16)
+        reply[:4] = b"\x08\x00\xff\x36"
+        struct.pack_into("<H", reply, 4, 0x8B40)
+        reply[14] = sum(reply[1:14]) & 255
+        transport = self.Transport(bytes(reply))
+        self.assertEqual(transport.read16(0x868C704A), 0x8B40)
+        self.assertEqual(transport.controls, [0, 1, 1])
+        self.assertEqual(transport.sent, [service.build_0x9b(0x868C704A)])
+        with self.assertRaises(service.CameraError):
+            transport.exchange(service.build_0x9c(0x8631801A, 1))
+        self.assertEqual(len(transport.sent), 1)
+
+    def test_write_method_still_refuses_unknown_addresses(self):
+        with self.assertRaises(service.CameraError):
+            service.Link.write_u16_rmw(FakeLink(), 0x12345678, 0xFFFF, 0)
+
+    def test_write_addresses_are_the_fixed_allowlist(self):
+        expected = {*service.VER_FIELDS, service.ADDR_SIG_BYPASS, service.ADDR_VER_SKIP,
+                    service.ADDR_MENU_STATE, service.ADDR_MENU_INSN,
+                    *(item[1] for item in service.USB_LOCK_GATES)}
+        self.assertEqual(service.WRITABLE_ADDRESSES, expected)
+        self.assertEqual(len(expected), 13)
+        cli = (Path(__file__).resolve().parent.parent / "tools/cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("write_u16_rmw", cli)
+
+
+class BaseIdentity(unittest.TestCase):
+    def test_known_base_is_compatible(self):
+        status = install.parse_base_identity(base_identity())
+        self.assertEqual(status.kind, "compatible")
+        self.assertEqual((status.abi, status.variant, status.version), (4, 2, "1.1.1"))
+
+    def test_only_known_loader_and_variants_are_compatible(self):
+        self.assertEqual(install.parse_base_identity(base_identity(variant=1)).kind, "compatible")
+        bad_crc = bytearray(base_identity())
+        bad_crc[56] ^= 1
+        for raw in (base_identity(variant=3), base_identity(abi=3),
+                    base_identity(loader_size=0x871), base_identity(loader_crc=1),
+                    base_identity(caps=7), bytes(bad_crc)):
+            self.assertEqual(install.parse_base_identity(raw).kind, "unknown")
+
+    def test_a_stock_camera_and_an_unknown_base_are_distinct(self):
+        stock = FakeLink()
+        self.assertEqual(install.inspect(stock).base.kind, "stock")
+        unknown = FakeLink()
+        unknown.memory[0x870F8000] = 0xE92D
+        self.assertEqual(install.inspect(unknown).base.kind, "unknown")
+        compatible = FakeLink()
+        compatible.memory[0x870F8000] = 0xE92D
+        put_words(compatible.memory, 0x870FBFC0, base_identity())
+        self.assertEqual(install.inspect(compatible).base.kind, "compatible")
+
+    def test_the_built_base_matches_the_recognition_constants(self):
+        image = Path(__file__).resolve().parent.parent / "build/base/03_program.bin"
+        if not image.is_file():
+            self.skipTest("先运行 ./s5 test 准备底座")
+        raw = image.read_bytes()[0x070FBFC0 - 0x06280000:0x070FBFC0 - 0x06280000 + 64]
+        status = install.parse_base_identity(raw)
+        self.assertEqual(status.kind, "compatible")
+        self.assertEqual((status.abi, status.variant, status.version), (4, 2, "1.1.1"))
+
+
+class Unlock(unittest.TestCase):
+    def test_inspection_is_read_only(self):
+        link = FakeLink()
+        check = install.inspect(link)
+        self.assertTrue(check.anchors_ok)
+        self.assertFalse(check.unlocked)
+        self.assertEqual(check.base.kind, "stock")
+        self.assertEqual(link.writes, [])
+
+    def test_unlock_writes_only_the_known_addresses_and_verifies(self):
+        link = FakeLink()
+        lines = install.unlock(link)
+        after = install.inspect(link)
+        self.assertTrue(after.unlocked)
+        self.assertTrue(after.anchors_ok)
+        self.assertEqual(after.base.kind, "stock")
+        self.assertEqual({address for address, _ in link.writes}, service.WRITABLE_ADDRESSES)
+        self.assertTrue(all(address in service.WRITABLE_ADDRESSES for address, _ in link.writes))
+        self.assertIn("解锁已回读确认", lines[-1])
+        count = len(link.writes)
+        again = install.unlock(link)
+        self.assertIn("已经处于解锁状态", again[0])
+        self.assertEqual(len(link.writes), count)
+
+    def test_masked_writes_keep_the_neighbouring_bits(self):
+        link = FakeLink()
+        link.memory.update({
+            0x88AA0DE4: 0x5A01, 0x88CC0DCC: 0x7704, 0x88CC0DCA: 0x0399,
+            0x88CA96AC: 0xA7B2, 0x88CC1DA0: 0xC301, 0x88A749BE: 0x9902,
+        })
+        install.unlock(link)
+        self.assertEqual(link.memory[0x88AA0DE4], 0x5A00)
+        self.assertEqual(link.memory[0x88CC0DCC], 0x7700)
+        self.assertEqual(link.memory[0x88CC0DCA], 0x0099)
+        self.assertEqual(link.memory[0x88CA96AC], 0xA4B2)
+        self.assertEqual(link.memory[0x88CC1DA0], 0xC300)
+        self.assertEqual(link.memory[0x88A749BE], 0x9904)
+
+    def test_bad_anchor_or_active_wireless_never_writes(self):
+        bad_anchor = FakeLink()
+        bad_anchor.memory[0x868C704A] = 0
+        self.assertFalse(install.inspect(bad_anchor).anchors_ok)
+        with self.assertRaises(install.SetupError):
+            install.unlock(bad_anchor)
+        self.assertEqual(bad_anchor.writes, [])
+
+        wireless = FakeLink()
+        wireless.memory[service.SAFETY_WIRELESS_GATES[0][0]] = 1
+        self.assertTrue(install.inspect(wireless).wireless)
+        with self.assertRaises(install.SetupError):
+            install.unlock(wireless)
+        self.assertEqual(wireless.writes, [])
+
+    def test_installed_or_unknown_base_is_not_unlocked(self):
+        compatible = FakeLink()
+        compatible.memory[0x870F8000] = 0xE92D
+        put_words(compatible.memory, 0x870FBFC0, base_identity())
+        with self.assertRaises(install.SetupError):
+            install.unlock(compatible)
+        self.assertEqual(compatible.writes, [])
+
+        unknown = FakeLink()
+        unknown.memory[0x870F8000] = 0xE92D
+        with self.assertRaises(install.SetupError):
+            install.unlock(unknown)
+        self.assertEqual(unknown.writes, [])
+
+    def test_a_failed_readback_stops_the_operation(self):
+        link = FakeLink()
+        link.stuck.add(service.USB_LOCK_GATES[-1][1])
+        with self.assertRaises(install.SetupError) as caught:
+            install.unlock(link)
+        self.assertIn("解锁写入中断", str(caught.exception))
+        self.assertIn("关闭相机再开机", str(caught.exception))
+        self.assertTrue(link.writes)
+
+
+class CardInstall(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.volume = root / "S5"
+        for name, data in (("DCIM/100_PANA/P1000001.JPG", b"photo"),
+                           ("S5X.TXT", b"setting = 1\nend\n"),
+                           ("S5_MOD.BIN", b"old program"),
+                           ("S5___V30.bin", b"old base")):
+            path = self.volume / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.base = root / "base.bin"
+        self.program = root / "program.bin"
+        self.base.write_bytes(b"new base data")
+        self.program.write_bytes(b"new program")
+        self.backup = root / "backup"
+        self.disk_calls = []
+        self.patches = [
+            mock.patch.object(card, "_check", lambda volume: {
+                "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 64_000_000_000,
+                "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
+            }),
+            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or b""),
+            mock.patch.object(card, "BACKUP_ROOT", self.backup),
+        ]
+        for patched in self.patches:
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def call(self, expected=None):
+        return card.write_install(
+            self.volume, base_path=self.base, program_path=self.program,
+            expected_base_sha256=expected or hashlib.sha256(self.base.read_bytes()).hexdigest())
+
+    def test_install_writes_both_and_preserves_settings_and_photos(self):
+        lines, info = self.call()
+        self.assertEqual((self.volume / "S5___V30.bin").read_bytes(), b"new base data")
+        self.assertEqual((self.volume / "S5_MOD.BIN").read_bytes(), b"new program")
+        self.assertEqual((self.volume / "S5X.TXT").read_bytes(), b"setting = 1\nend\n")
+        self.assertEqual((self.volume / "DCIM/100_PANA/P1000001.JPG").read_bytes(), b"photo")
+        self.assertFalse((self.volume / "S5_BASE.NEW").exists())
+        self.assertFalse((self.volume / "S5_MOD.NEW").exists())
+        self.assertEqual(self.disk_calls, [("unmount", "disk-test"), ("mount", "readOnly", "disk-test"),
+                                           ("unmount", "disk-test")])
+        backups = {p.name for p in next(self.backup.iterdir()).iterdir()}
+        self.assertEqual(backups, {"S5_MOD.BIN", "S5___V30.bin", "S5X.TXT"})
+        self.assertEqual(info["volume_uuid"], "uuid-test")
+        self.assertEqual(set(info["hashes"]), {"S5___V30.bin", "S5_MOD.BIN"})
+        self.assertIn("S5X.TXT 和照片没有改动", lines[-1])
+
+    def test_wrong_base_is_refused_before_touching_the_card(self):
+        with self.assertRaises(card.CardError):
+            self.call("0" * 64)
+        self.assertEqual((self.volume / "S5_MOD.BIN").read_bytes(), b"old program")
+        self.assertEqual((self.volume / "S5___V30.bin").read_bytes(), b"old base")
+        self.assertEqual(self.disk_calls, [])
+        self.assertFalse(self.backup.exists())
+
+
+class Receipt(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.base = self.root / "build/base/S5___V30.bin"
+        self.program = self.root / "build/card/S5_MOD.BIN"
+        self.base.parent.mkdir(parents=True)
+        self.program.parent.mkdir(parents=True)
+        self.base.write_bytes(b"base")
+        self.program.write_bytes(b"program")
+        self.info = {
+            "volume": "/Volumes/TEST", "volume_uuid": "uuid",
+            "hashes": {"S5___V30.bin": hashlib.sha256(b"base").hexdigest(),
+                       "S5_MOD.BIN": hashlib.sha256(b"program").hexdigest()},
+            "sizes": {"S5___V30.bin": 4, "S5_MOD.BIN": 7},
+        }
+
+    def test_receipt_is_bound_to_the_written_build(self):
+        install.save_ready(self.info, root=self.root)
+        self.assertEqual(install.require_ready(root=self.root)["volume"], "/Volumes/TEST")
+        self.program.write_bytes(b"other program")
+        with self.assertRaises(install.SetupError):
+            install.require_ready(root=self.root)
+
+    def test_missing_receipt_is_refused(self):
+        with self.assertRaises(install.SetupError):
+            install.require_ready(root=self.root)
+
+    def test_broken_json_is_refused(self):
+        ready = self.root / "build" / install.READY_FILE
+        ready.write_text("{", encoding="utf-8")
+        with self.assertRaises(install.SetupError):
+            install.require_ready(root=self.root)
+        ready.write_text(json.dumps({"schema": 99}), encoding="utf-8")
+        with self.assertRaises(install.SetupError):
+            install.require_ready(root=self.root)
+
+
+class CliFlow(unittest.TestCase):
+    def call(self, fake, args, ready):
+        output = io.StringIO()
+        with mock.patch.object(service, "Link", lambda: fake), \
+                mock.patch.object(install, "require_ready", ready), \
+                redirect_stdout(output):
+            code = cli.cmd_unlock(args)
+        return code, output.getvalue()
+
+    def test_default_is_a_read_only_check(self):
+        fake = FakeLink()
+        code, output = self.call(fake, [], lambda: self.fail("只读检查不该要安装凭据"))
+        self.assertEqual(code, 0)
+        self.assertIn("只读检查通过", output)
+        self.assertEqual(fake.writes, [])
+
+    def test_apply_will_not_write_without_a_ready_receipt(self):
+        fake = FakeLink()
+        with self.assertRaises(install.SetupError):
+            self.call(fake, ["--apply"], mock.Mock(side_effect=install.SetupError("没有凭据")))
+        self.assertEqual(fake.writes, [])
+
+    def test_apply_uses_the_unlock_and_reports_success(self):
+        fake = FakeLink()
+        code, output = self.call(fake, ["--apply"], lambda: {})
+        self.assertEqual(code, 0)
+        self.assertTrue(install.inspect(fake).unlocked)
+        self.assertIn("解锁已回读确认", output)
+        self.assertIn("不要关机", output)
+
+    def test_a_compatible_base_does_not_need_unlock(self):
+        fake = FakeLink()
+        fake.memory[0x870F8000] = 0xE92D
+        put_words(fake.memory, 0x870FBFC0, base_identity())
+        code, output = self.call(fake, ["--apply"], lambda: self.fail("已装底座不该要首装凭据"))
+        self.assertEqual(code, 0)
+        self.assertIn("不需要首次解锁", output)
+        self.assertEqual(fake.writes, [])
+
+
+class RescueCard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.volume = root / "S5"
+        self.volume.mkdir()
+        (self.volume / "S5_MOD.BIN").write_bytes(b"program")
+        (self.volume / "S5X.TXT").write_bytes(b"settings")
+        (self.volume / "DCIM").mkdir()
+        (self.volume / "DCIM/photo.jpg").write_bytes(b"photo")
+        self.official = root / "S5___V29.bin"
+        self.official.write_bytes(b"official firmware bytes")
+        self.digest = hashlib.sha256(self.official.read_bytes()).hexdigest()
+        self.disk_calls = []
+        for patched in (
+            mock.patch.object(card, "_check", lambda volume: {
+                "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 1,
+                "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
+            }),
+            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or b""),
+        ):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def test_rescue_card_only_adds_the_rescue_file(self):
+        lines = rescue.write_rescue_card(
+            self.volume, self.official, expected_sha256=self.digest,
+            expected_size=len(self.official.read_bytes()))
+        self.assertEqual((self.volume / "MC801.upd").read_bytes(), self.official.read_bytes())
+        self.assertEqual((self.volume / "S5_MOD.BIN").read_bytes(), b"program")
+        self.assertEqual((self.volume / "S5X.TXT").read_bytes(), b"settings")
+        self.assertEqual((self.volume / "DCIM/photo.jpg").read_bytes(), b"photo")
+        self.assertFalse((self.volume / "MC801.NEW").exists())
+        self.assertEqual([call[0] for call in self.disk_calls], ["unmount", "mount", "unmount"])
+        self.assertIn("MC801.upd", lines[1])
+
+    def test_wrong_official_image_is_refused_before_writing(self):
+        with self.assertRaises(rescue.RescueError):
+            rescue.write_rescue_card(self.volume, self.official, expected_sha256="0" * 64,
+                                     expected_size=len(self.official.read_bytes()))
+        self.assertFalse((self.volume / "MC801.upd").exists())
+        self.assertEqual(self.disk_calls, [])
+
+    def test_the_dial_and_keys_we_tell_people_are_what_the_camera_checks(self):
+        """救砖和服务模式按的键一样，只看驱动拨盘停在哪里。运行原厂开机时的那段真实代码，和说明、工具的提示对照。"""
+        dial = {"单拍": 0x300, "连拍 I": 0x1EA, "连拍 II": 0x13D, "间隔拍摄": 0x9C, "自拍": 0}       # 拨盘的电压，依次转过去
+        found = {(name, keys): way for name, volts in dial.items() for keys in ("▶ 和 AF-ON", "▶", "AF-ON", "") if (way := self.power_on(volts, keys))}
+        self.assertEqual(found, {("单拍", "▶ 和 AF-ON"): "服务模式", ("连拍 II", "▶ 和 AF-ON"): "另一种模式", ("自拍", "▶ 和 AF-ON"): "救砖"})
+        self.assertIsNone(self.power_on(dial["自拍"], "▶ 和 AF-ON", card=False), "没插卡就照常开机")
+        lines = rescue.write_rescue_card(self.volume, self.official, expected_sha256=self.digest, expected_size=len(self.official.read_bytes()))
+        guide = (Path(__file__).parents[1] / "docs/first-install.md").read_text(encoding="utf-8").split("## 救砖卡")[1]
+        for text in (lines[-1], guide):
+            self.assertIn("转到自拍", text)
+            self.assertIn("▶ 和 AF-ON", text)
+
+    def power_on(self, volts, keys, card=True):
+        """这样拨、这样按，开机时走哪条路；照常开机为 None。"""
+        pins = {0x7F080420: "AF-ON" in keys, 0x7F080050: "▶" in keys, 0x7F080410: card, 0x7F080094: False, 0x7F082814: False, 0x7F081000: True}
+        uc, way, end, mode = Uc(UC_ARCH_ARM, UC_MODE_THUMB), [], 0x30000000, 0x062B5C26
+        uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A15)
+        for at, size in ((stock.BASE & ~0xFFFFF, 0x04000000), (0x7F000000, 0x100000), (end, 0x10000)):
+            uc.mem_map(at, size)
+        uc.mem_write(stock.BASE, stock.image())
+        for at, down in pins.items():
+            uc.mem_write(at, struct.pack("<H", 0 if down else 0x10))    # 低电平是按下、插着
+        uc.mem_write(0x08E21132, struct.pack("<H", volts))
+        uc.mem_write(mode, struct.pack("<H", 1))                        # 平时开机是 1，进服务模式改成 2
+        skip = dict.fromkeys((0x06549D22, 0x06549DF8, 0x065451A0, 0x06469EAA, 0x06469E08, 0x066C23E8), None)       # 量电压、清缓存、等待
+        skip.update({0x063CA7A6: "救砖", 0x067412C0: "另一种模式"})
+
+        def step(uc, at, *_):
+            if at in skip:
+                way.extend(filter(None, [skip[at]]))
+                uc.reg_write(UC_ARM_REG_R0, 0)
+                uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        uc.hook_add(UC_HOOK_CODE, step)
+        uc.reg_write(UC_ARM_REG_SP, end + 0xF000)
+        uc.reg_write(UC_ARM_REG_LR, end | 1)
+        uc.emu_start(0x063C8BE2 | 1, end, count=200000)
+        if struct.unpack("<H", uc.mem_read(mode, 2)) == (2,):
+            way.append("服务模式")
+        return way[0] if way else None
+
+
+if __name__ == "__main__":
+    unittest.main()
