@@ -146,6 +146,25 @@ def view(read) -> str:
     return text + f"；裁切 {crop[0]}×{crop[1]}，送去处理 {source[0]}×{source[1]}"
 
 
+FOCUS_COLUMNS = ("间隔毫秒", "人脸框", "对焦状态", "认识", "在跟", "镜头位置", "我们加的", "清晰度一", "清晰度二", "估距差几格", "估距说该在", "信估距", "第几区")
+
+
+def focus_frames(read) -> list[tuple]:
+    """录像时逐帧记下的对焦，从早到晚，每帧一行，各列见 FOCUS_COLUMNS。只有打开“人脸追焦”时才有。
+
+    “估距”是相机自己估的，只有微动时才有：正数是该往远处走，负数往近处，没有答案时空着。人站着不动、画面清楚时，它该在 0 附近；
+    “信估距”是我们核对以后信不信它；“第几区”是它看的那一块画面，人没动它却老在换，估距就会跟着跳。"""
+    at = {name: (offset, n) for name, offset, n, _ in diag_fields()}
+    (log, size), (counter, _) = at["focus_log"], at["focus_frames"]
+    count, = struct.unpack("<I", read(layout.DIAG_AT + counter, 4))
+    words, rows, out = struct.unpack(f"<{size}I", read(layout.DIAG_AT + log, 4 * size)), size // 4, []
+    for k in range(max(0, count - rows), count):
+        a, b, c, d = words[4 * (k % rows):4 * (k % rows) + 4]
+        out.append((a >> 16 & 255, a & 511, a >> 9 & 7, a >> 12 & 1, a >> 13 & 1, b & 0xFFFF, (b >> 16 ^ 0x8000) - 0x8000, c & 0xFFFF, c >> 16,
+                    *((round((d >> 16) / 1024 - 8, 2), d & 0xFFFF) if d else ("", "")), a >> 14 & 1, a >> 24))
+    return out
+
+
 def report(read) -> str:
     """read(地址, 字节数) 可以是真相机，也可以是测试里的相机模型。"""
     magic, abi, loaded, probed, error, drive = struct.unpack("<II4B", read(layout.LOADER_TABLE, 12))
@@ -196,6 +215,13 @@ def report(read) -> str:
                             + ("，重新对焦" if w >> 16 & 1 else "") + gap)
                 last = boot, at
             text = "".join(rows) or "无"
+        elif name == "focus_lens":
+            text = f"{v[0]} 毫米，{v[1]:,} 到 {v[2]:,}，{v[3]}，{'没有报' if v[4] == 0xFFFF else v[4]}" if v[0] else "还没有"
+        elif name == "focus_log":
+            rows = focus_frames(read)
+            boxes = [r[1] for r in rows if r[1]]
+            text = (f"有人脸框的 {len(boxes)} 帧" + (f"（{min(boxes)} 到 {max(boxes)}）" if boxes else "") + f"，在跟的 {sum(r[4] for r in rows)} 帧，有估距的 {sum(r[9] != '' for r in rows)} 帧。"
+                    "逐帧另存：./s5 cam 对焦.csv") if rows else "无"
         elif name == "cores":
             text = "；".join(f"{task} " + ("、".join(str(k) for k in range(4) if seen >> k & 1) or "还没有") for task, seen in zip(("界面", "绘制", "拍摄"), v))
         elif name in ("vg_error", "refused_at", "refused_word"):

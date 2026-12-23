@@ -1,4 +1,5 @@
 """录像。"""
+from .focus import FACE_FOLLOW
 from .model import ANY, OFF, ON, Call, Group, Half, Insert, Old, Page, Setting, T, Word  # noqa: F401
 
 
@@ -170,6 +171,7 @@ PAGE = Page(T("录像", "Video"), (
         T("高感光度下颗粒会更明显。",
           "Grain is more visible at high ISO.")),
         needs={ANY: ("nr3d_off",)}, old=Old(0x15, 0, 1)),
+    FACE_FOLLOW,
     Setting("video.menu", T("录像规格菜单", "Rec Quality list"), (
         T("整理原厂菜单里很长的“录制质量”列表。只对 MOV 生效。",
           "Tidies up the long Rec Quality list in the camera's menu. MOV only."),

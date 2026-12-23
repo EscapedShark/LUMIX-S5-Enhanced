@@ -137,7 +137,7 @@ class Import(unittest.TestCase):
                          x1B=0x32, x32=2, x41=1, x43=1, x72=3, x7A=0x11, x7B=1)
         c = Camera({OLD: old}).load()
         self.assertEqual(settings(c), {"video.unlock": 1, "video.unlimited": 1, "video.hevc_rate": 0, "video.hdmi": 1,
-                                       "video.cinema": 0, "video.nr3d_off": 1, "video.menu": 3, "burst.dial2": 1, "burst.electronic": 2,
+                                       "video.cinema": 0, "video.nr3d_off": 1, "focus.face": 0, "video.menu": 3, "burst.dial2": 1, "burst.electronic": 2,
                                        "burst.afc": 1, "burst.photo6k": 1, "view.hz120": 1, "card.fast_playback": 1, "card.format_guard": 1,
                                        "color.on": 0, "color.lut": 0, "color.strength": 0, "ui.language": 0, "ui.theme": 1})
         self.assertEqual(c.diag("settings_from"), 3)

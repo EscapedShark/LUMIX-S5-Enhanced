@@ -29,9 +29,9 @@ SAME_AS_OLD = {
     ("burst.photo6k", 1): "burst_6k_boost=1", ("view.hz120", 1): "flash120_mode=2", ("card.fast_playback", 1): "sd_playback_fix=1",
 }
 # 没有可比的：旧版的 LUT 只改显示，现在改的是图像处理（test_lut）；旧版的“仅官方”并不筛选；旧版没有降码率（test_rate），也没有 48p 的两种尺寸可选（test_wide）；
-# 格式化保护和连拍的钩子换了位置，运行真实的原厂代码来检查（test_storage、test_burst）。
+# 格式化保护和连拍的钩子换了位置，运行真实的原厂代码来检查（test_storage、test_burst）；旧版也没有人脸追焦（test_focus）。
 NOT_AS_OLD = {("video.menu", 2), ("video.unlock", 2), ("video.hevc_rate", 1), ("video.hevc_rate", 2), ("card.format_guard", 1), ("burst.dial2", 1), ("burst.electronic", 1), ("burst.electronic", 2), ("burst.afc", 1), ("burst.afc", 2),
-              ("color.on", 1)}
+              ("color.on", 1), ("focus.face", 1)}
 # 有意与旧版不同的地方：“解锁录像格式”还带着旧版没有的 4K 47.95p 和几种全画幅规格（test_full60、test_wide）；真 24.00p 和 ALL-I 拿掉了（PLAN 第 7 节）。
 FULL_FRAME, NEW_QUALITY = ("class_48p", "sizes", "full60", "wide_sensor", "wide", "full_pick"), 0x9D
 ADDED = {("video.unlock", 1): {at for g in catalog.GROUPS if g.name in FULL_FRAME for it in g.items for at in ((it.at,) if isinstance(it, Half) else (it.at, it.at + 2))}}
@@ -228,9 +228,11 @@ class CallSites(unittest.TestCase):
             "video_settings": (SCRATCH + 0xC000, SCRATCH + 0xD000), "video_crop": (SCRATCH + 0xC000, 2, 0, 0), "video_aspect": (), "video_first_line": (0, 1), "video_file_size": (0x2BC, SCRATCH + 0xD000, SCRATCH + 0xD004),
             "video_codec_size": (SCRATCH + 0xC000, SCRATCH + 0xD000, SCRATCH + 0xD004), "video_frame_size": (0, 3, SCRATCH + 0xC000, SCRATCH + 0xD000),
             "video_rate": (1, 2, 3, 4), "video_format_rate": (0x2BC,), "video_rate_text": (0x9B, SCRATCH + 0xD000, 2),
-            "lut_photo": (SCRATCH + 0xD000, SCRATCH + 0xE000), "lut_view": (SCRATCH + 0xD000, SCRATCH + 0xE000)}
+            "lut_photo": (SCRATCH + 0xD000, SCRATCH + 0xE000), "lut_view": (SCRATCH + 0xD000, SCRATCH + 0xE000),
+            "focus_frame": (), "focus_locked": (), "focus_wobble": (3,)}
 
-    REGS = {"video_aspect": {"r9": SCRATCH + 0xE000}, "video_rate": {"r4": SCRATCH + 0xE000, "r5": SCRATCH + 0xE000}}      # 那一处用到的别的寄存器
+    REGS = {"video_aspect": {"r9": SCRATCH + 0xE000}, "video_rate": {"r4": SCRATCH + 0xE000, "r5": SCRATCH + 0xE000},
+            "focus_wobble": {"r4": SCRATCH + 0xE000}}      # 那一处用到的别的寄存器
 
     def test_every_hook_runs_from_its_call_site(self):
         """每个钩子都真的从原厂的调用点进去一次，call_site() 会检查寄存器、栈和中断。新增钩子时在 ARGS 里补上参数。"""

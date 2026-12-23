@@ -154,7 +154,7 @@ To confirm that the program has loaded: power off, enter service mode as in step
 
 ## All features
 
-There are 6 pages and 19 settings, plus 4 actions on the Setup page. Enhanced features are off by default; changes take effect at once and are written to `S5X.TXT` when you return to Live View. Every value and all help are in the [feature list](docs/features.md).
+There are 6 pages and 20 settings, plus 4 actions on the Setup page. Enhanced features are off by default; changes take effect at once and are written to `S5X.TXT` when you return to Live View. Every value and all help are in the [feature list](docs/features.md).
 
 | Menu page | Feature | What it does and what to know |
 |---|---|---|
@@ -164,6 +164,7 @@ There are 6 pages and 19 settings, plus 4 actions on the Setup page. Enhanced fe
 | Video | Keep HDMI on | HDMI output no longer goes black and reconnects when recording starts. For external monitors and capture cards. |
 | Video | V-Log unprocessed | Sharpening and 2D noise reduction go to zero and 3D NR is off, keeping the sensor's own texture. For grading; leave it off for footage used as it is. |
 | Video | Disable 3D NR | Turns off multi-frame 3D noise reduction; motion in the shadows smears less, grain is more visible at high ISO. |
+| Video | Face follow | Experimental. In video with continuous AF, the lens keeps up better when people walk or lean toward or away from you; needs a detected face. Only tested on a computer so far. |
 | Video | Rec Quality list | Tidies the Rec Quality list (MOV): As is / Sorted / Factory / Cinema; the mode in use is never hidden. |
 | Color | Apply LUT | Main switch, off by default. Photos, video and Live View get the LUT only while it is on; turning it off restores the camera's colors at once and keeps the LUT and strength. See the highlight above. |
 | Color | LUT | 40 built in + 8 custom slots; applies to photos, video and Live View. The V-Log group is for V-Log Photo Style only; not with HLG or Filter Effect. See the highlight above. |

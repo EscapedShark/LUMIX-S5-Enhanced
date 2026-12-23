@@ -246,16 +246,19 @@ def cmd_rescue(args) -> int:
 
 
 def cmd_cam(args) -> int:
-    """只读查看相机状态（USB 服务模式）；./s5 cam <地址> <字节数> <文件> 另存一段内存"""
+    """只读查看相机状态（USB 服务模式）；./s5 cam <文件>.csv 顺便存下最后几秒录像的逐帧对焦；./s5 cam <地址> <字节数> <文件> 另存一段内存"""
     from . import camera
-    if len(args) not in (0, 3):
-        print("用法：./s5 cam，或 ./s5 cam <十六进制地址> <字节数> <文件>", file=sys.stderr)
+    if len(args) not in (0, 3) and not (len(args) == 1 and args[0].endswith(".csv")):
+        print("用法：./s5 cam，或 ./s5 cam <文件>.csv，或 ./s5 cam <十六进制地址> <字节数> <文件>", file=sys.stderr)
         return 2
     with camera.Link() as link:
-        if args:
+        if len(args) == 3:
             Path(args[2]).write_bytes(link.read(int(args[0], 16), int(args[1], 0)))
-        else:
-            print(camera.report(link.read))
+            return 0
+        print(camera.report(link.read))
+        if args:
+            rows = (camera.FOCUS_COLUMNS, *camera.focus_frames(link.read))
+            Path(args[0]).write_text("".join(",".join(map(str, r)) + "\n" for r in rows), encoding="utf-8-sig")        # 带标记，表格软件才认得出中文
     return 0
 
 

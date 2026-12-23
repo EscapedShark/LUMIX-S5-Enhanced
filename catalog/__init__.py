@@ -1,10 +1,10 @@
 """功能目录：菜单、帮助、设置文件、补丁和文档都由这里生成。"""
-from . import burst, color, device, monitor, system, video
+from . import burst, color, device, focus, monitor, system, video
 from .color import LUTS, SERIES  # noqa: F401
 from .model import Action, Setting, T, english  # noqa: F401
 
 PAGES = (video.PAGE, color.PAGE, burst.PAGE, monitor.PAGE, system.PAGE, device.PAGE)
-GROUPS = (*video.GROUPS, *color.GROUPS, *burst.GROUPS, *monitor.GROUPS, *system.GROUPS)
+GROUPS = (*video.GROUPS, *focus.GROUPS, *color.GROUPS, *burst.GROUPS, *monitor.GROUPS, *system.GROUPS)
 SETTINGS = tuple(r for p in PAGES for r in p.rows if isinstance(r, Setting))
 ACTIONS = tuple(r for p in PAGES for r in p.rows if isinstance(r, Action))
 

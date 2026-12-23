@@ -7,6 +7,7 @@ import unittest
 import catalog
 from tools import layout
 from tests.camera import BACK, DOWN, INFO, NEXT, PREVIOUS, RIGHT, UC_ARM_REG_CPSR, UC_HOOK_CODE, Camera, program
+from tests.focus import Shot, path
 from tests.helpers import camera, settings_file, turn
 from tests.video import APSC, K59, P48, P50, P60, UHD, Recorder
 
@@ -95,6 +96,15 @@ class Budget(Limited):
         for rate, size in ((P60, UHD), (P48, K59), (P50, K59)):
             self.within(4_100, (r := Recorder({"video.unlock": 1}, rate, size=size)).c, r.frame)
         self.within(105, (r := Recorder({"video.unlock": 1}, area=APSC)).c, r.frame)
+
+    def test_focus_hooks(self):
+        """对焦任务每帧跑一次，三处合计。"""
+        still, toward = path((0, 2.5)), path((0, 5), (1.5, 5), (4, 2))
+        for limit, seconds, metres, face in ((410, 1.5, still, False), (1050, 1.5, still, True), (1090, 3.0, toward, True)):      # 没有人脸；人不动；正在跟
+            s = Shot({"focus.face": 1}, metres, face=lambda t: face).run(seconds)
+            self.within(limit, s, s.frame)
+        s = Shot({}, toward).run(3.0)
+        self.assertEqual(s.count(s.frame), 0, "关着的时候，原厂走不到我们这里")
 
     def test_interrupts_are_never_off_for_long(self):
         """关着中断时，这个核心上别的任务全停着。"""
