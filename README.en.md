@@ -10,7 +10,7 @@
 
 An in-camera enhancement program for the Panasonic DC-S5: video formats, LUTs, burst shooting, Live View and memory-card protection, all switched on and off on the camera's own screen — no computer needed while shooting.
 
-**The menu is super smooth, and every feature listed here is ready to use.** The menu runs directly on the camera screen: turn the dial to change pages, up/down to select, left/right to adjust, DISP for help, and touch works too. Pages, choices and values respond instantly. If something does not work for you or you have a suggestion, please [open an issue](https://github.com/EscapedShark/LUMIX-S5-Enhanced/issues).
+**The menu is super smooth.** The menu runs directly on the camera screen: turn the dial to change pages, up/down to select, left/right to adjust, DISP for help, and touch works too. Pages, choices and values respond instantly. Which features have been checked on a camera is listed under [Limits and notes](#limits-and-notes). If something does not work for you or you have a suggestion, please [open an issue](https://github.com/EscapedShark/LUMIX-S5-Enhanced/issues).
 
 The program is a single file, `S5_MOD.BIN`, at the root of the memory card, loaded by the base already installed in the camera. Remove it and pull the battery once and the camera is back to stock behavior; a stock camera needs [first installation](docs/first-install.md) before its first use.
 
@@ -110,7 +110,7 @@ This is not an HDMI capture card or a USB webcam: the S5's USB-C port does not o
 2. Connect the phone to the Mac, unlock it, and run `./s5 monitor --phone` to install the app. This needs Xcode and an Apple ID. Apps signed by a free account last 7 days; connect the phone and run the command again to renew.
 3. Connect the iPhone directly to the camera with a USB-C data cable and open the S5 Monitor app (“S5 监视器”). Allow camera access and accessory connection when asked.
 
-The same code also runs on the Mac: `./s5 monitor`. If the phone shows no picture, use it first to tell whether the camera or phone side is at fault. Full steps, checks and troubleshooting are in [iPhone monitor](docs/iphone-monitor.md).
+The same code also runs on the Mac: `./s5 monitor`. If the phone shows no picture, use it first to tell whether the camera or phone side is at fault. Full steps and troubleshooting are in [iPhone monitor](docs/iphone-monitor.md).
 
 Only the iPhone version exists; it has been used directly on an iPhone 15 Pro Max, and there is no Android app. 1024 wide is enough for framing, exposure and confirming that you are recording; for critical focus use the camera screen or an HDMI monitor. Use a data cable — a charge-only cable will not work.
 
@@ -151,6 +151,17 @@ To confirm that the program has loaded: power off, enter service mode as in step
 - **After installing a new program version, take the battery out once.** The power switch does not clear the memory the program lives in; `./s5 card` backs up the old program and settings to `build/card-backup/` first.
 - **Return to stock behavior:** remove `S5_MOD.BIN` from the card and pull the battery once. The base stays flashed; it just does not load the enhanced program.
 - **Restore defaults:** Setup → Restore defaults turns every enhancement off. Photos and videos are not touched; language and accent color stay.
+
+### If the camera misbehaves
+
+If the screen goes black, the camera hangs or recording fails, try these in order:
+
+1. Turn the mode dial to P/A/S/M. If the picture comes back, open Control Center and turn off the feature you just enabled.
+2. If there is no response, take the battery out for about 10 seconds. **Turn the mode dial to P/A/S/M before you put it back**: settings are stored on the card, so with the dial still on Creative Video it may happen again. After power-on, turn that feature off and return to Live View so the change is saved.
+3. If the camera is wrong from power-on, or the menu will not open: move `S5X.TXT` and `S5X.BAK` from the root of both cards to a computer (plus `S5_CC.CFG` if you upgraded from an older version) and pull the battery once. Every enhancement goes back to its default, off.
+4. If that does not help: remove `S5_MOD.BIN` from the card and pull the battery once; the camera is back to stock behavior. Removing the card without pulling the battery does nothing, because the program is still in the camera's memory.
+
+To go back to the previous program version, open the folder with the latest date in `build/card-backup/`, copy both `S5_MOD.BIN` and `S5X.TXT` from it to the card root, and pull the battery once.
 
 ## All features
 
@@ -221,7 +232,9 @@ You get a JPG and a MOV; drag both into the Mac Photos app and they become one L
 ## Limits and notes
 
 - Panasonic DC-S5 (MC801) with official firmware V2.90 only.
-- First installation writes the base; follow the full steps in [first installation](docs/first-install.md). The rescue card rewrites the whole firmware; use it only for recovery.
+- First installation writes the base; follow the full steps in [first installation](docs/first-install.md). The rescue card rewrites the whole firmware; use it only for recovery. The write and flash steps of first installation have not yet been carried out on a stock camera, and the rescue card has not been used on a real camera.
+- **Checked on a camera:** program loading, saving settings, the Chinese and English menus, in-camera format protection, recording full-frame 3K 60p (2944×1664) and 21:9 48p (5376×2240 and 3840×1600), and the iPhone monitor's picture, tap to focus and recording from the phone.
+- **Actual effect not yet checked item by item:** the other video formats (including 5120×2272 50p), HEVC bit rate, no recording limit, keeping HDMI on, V-Log unprocessed, disabling 3D NR, the Rec Quality list, the burst features, 120Hz Live View, faster playback, LUT colors in photos and videos, your own LUTs, and Live Photos. Face follow (experimental) has only been verified on a computer. Try a feature yourself before relying on it for important work.
 - Phone monitoring is a 1024-wide preview for framing, exposure and confirming that you are recording; for critical focus use the camera screen or HDMI.
 - Built-in LUTs are community data and project formulas, not manufacturer LUTs.
 - If something does not work or you have a suggestion, please [open an issue](https://github.com/EscapedShark/LUMIX-S5-Enhanced/issues).

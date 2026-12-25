@@ -6,3 +6,8 @@ __pycache__/
 .DS_Store
 monitor/S5Monitor.xcodeproj/project.xcworkspace/
 xcuserdata/
+
+# 作者自己的上机记录和内部审核，只留在本机
+/docs/camera-check-*.md
+/docs/camera-todo.md
+/docs/audit-and-roadmap-*
