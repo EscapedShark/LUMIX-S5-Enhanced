@@ -1,7 +1,7 @@
 """命令入口。"""
 from __future__ import annotations
 
-import fcntl
+import json
 import os
 import re
 import subprocess
@@ -11,8 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+from .host import PACKED, WINDOWS, system
+
 ROOT = Path(__file__).resolve().parent.parent
-SPACES = "卡名里有空格的话，要用引号括起来，例如 '/Volumes/NO NAME'。别的名字也一样。"
+S5, CARD, SPACES = system.S5, system.CARD, system.SPACES
+MAC_ONLY = {"live", "monitor", "focus"}                     # 用的是苹果的系统功能
+NOT_YET = {"cam", "install", "unlock", "base"}              # Windows 上还没有做：要装 USB 驱动，要换掉只有 Mac 能用的加密工具
+FOR_SOURCE = {"build", "test", "docs", "shots"}             # 改代码的人才用得上，打包好的 s5.exe 里没有
 UPDATE = "只拔 USB 线，保持相机开机：MENU → 设置 → 版本显示 → 固件更新（名字也可能是“版本升级”）。\n更新完成前不要关机、取电池或拔卡。"
 
 
@@ -21,19 +26,21 @@ def _one_at_a_time(folder: Path):
     """同一时间只有一个命令在构建：中间文件的名字是固定的，两边一起写，就会读到对方写了一半的。进程没了，系统会自己放开这把锁。"""
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / ".lock", "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not system.lock(lock, wait=False):
             print("另一个命令正在构建，等它做完……", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            system.lock(lock, wait=True)
         yield
 
 
 def cmd_build(args) -> int:
     """构建 build/card/S5_MOD.BIN"""
-    from . import build, layout
-    with _one_at_a_time(ROOT / "build"):
-        i = build.build()
+    from . import layout
+    if PACKED:                      # 程序已经编好，放在包里
+        i = json.loads((ROOT / "build/build.json").read_text(encoding="utf-8"))
+    else:
+        from . import build
+        with _one_at_a_time(ROOT / "build"):
+            i = build.build()
     print(f"{i['build']}：{layout.PROGRAM_FILE} {i['file']:,} 字节（启动段 {i['boot']}，主程序 {i['main']:,}），变量 {i['variables']:,} 字节")
     print(f"SHA-256 {i['sha256']}")
     return 0
@@ -121,7 +128,7 @@ def cmd_card(args) -> int:
     """写卡：./s5 card /Volumes/卡名 [--no-backup | --wipe]。--wipe 先清空整张卡，不能恢复"""
     flags, names = {a for a in args if a.startswith("--")}, [a for a in args if not a.startswith("--")]
     if len(names) != 1 or flags - {"--no-backup", "--wipe"}:
-        print("用法：./s5 card /Volumes/卡名 [--no-backup | --wipe]\n"
+        print(f"用法：{S5} card {CARD} [--no-backup | --wipe]\n"
               "  --no-backup  不备份卡上原来的程序和设置\n"
               "  --wipe       先清空整张卡，设置和自己的 LUT 也删掉，不备份，不能恢复。有照片、视频，或者 DCIM 里有任何文件时不清"
               + (f"\n{SPACES}" if len(names) > 1 else ""), file=sys.stderr)
@@ -129,7 +136,7 @@ def cmd_card(args) -> int:
     if cmd_build([]):
         return 1
     from . import card
-    volume = Path(names[0])
+    volume = system.volume(names[0])
     if "--wipe" in flags:
         print("\n".join(card.wipe(volume)))
     print("\n".join(card.write(volume, backup_first=not flags)))
@@ -140,17 +147,17 @@ def cmd_lut(args) -> int:
     """自定义 LUT：./s5 lut <.cube 文件或文件夹>… /Volumes/卡名 [--vlog | --rec709]。最多 8 个，代替卡上原有的；./s5 lut --check 用两张实拍照片核对"""
     if args[:1] == ["--check"]:
         if len(args) != 4:
-            print("用法：./s5 lut --check <没开 LUT 的照片> <开着的照片> <LUT 的名称或 .cube>。两张要拍同一个场景，曝光和白平衡相同"
+            print(f"用法：{S5} lut --check <没开 LUT 的照片> <开着的照片> <LUT 的名称或 .cube>。两张要拍同一个场景，曝光和白平衡相同"
                   + (f"\n{SPACES}" if len(args) > 4 else ""), file=sys.stderr)
             return 2
         from . import lut_check
         print("\n".join(lut_check.compare(Path(args[1]), Path(args[2]), args[3])))
         return 0
-    flags, names = {a for a in args if a.startswith("--")}, [Path(a) for a in args if not a.startswith("--")]
+    flags, names = {a for a in args if a.startswith("--")}, [system.volume(a) for a in args if not a.startswith("--")]
     if len(names) < 2 or names[-1].suffix.lower() == ".cube" or flags - {"--vlog", "--rec709"} or len(flags) > 1:
-        print("用法：./s5 lut <.cube 文件或文件夹>… /Volumes/卡名 [--vlog | --rec709]\n"
+        print(f"用法：{S5} lut <.cube 文件或文件夹>… {CARD} [--vlog | --rec709]\n"
               "是不是给 V-Log 画面做的，由文件名、标题和灰阶判断；判断得不对时用后面的参数指定。\n"
-              "核对相机里的 LUT：./s5 lut --check", file=sys.stderr)
+              f"核对相机里的 LUT：{S5} lut --check", file=sys.stderr)
         return 2
     from . import card
     cut = len(names) > 2 and not all(map(os.path.exists, names))        # 名字在空格那里断开，就会多出不存在的来
@@ -245,13 +252,13 @@ def cmd_install(args) -> int:
     """首次安装写卡：./s5 install /Volumes/卡名 [--no-backup]。把底座和程序写到卡上，不改设置"""
     flags, names = {a for a in args if a.startswith("--")}, [a for a in args if not a.startswith("--")]
     if len(names) != 1 or flags - {"--no-backup"}:
-        print("用法：./s5 install /Volumes/卡名 [--no-backup]" + (f"\n{SPACES}" if len(names) > 1 else ""), file=sys.stderr)
+        print(f"用法：{S5} install {CARD} [--no-backup]" + (f"\n{SPACES}" if len(names) > 1 else ""), file=sys.stderr)
         return 2
     if cmd_build([]):
         return 1
     from . import card, install
     install.ensure_base()
-    lines, card_info = card.write_install(Path(names[0]), backup_first="--no-backup" not in flags)
+    lines, card_info = card.write_install(system.volume(names[0]), backup_first="--no-backup" not in flags)
     print("\n".join(lines))
     install.save_ready(card_info)
     print("\n安装卡已就绪。接下来（细节见 docs/first-install.md）：\n"
@@ -297,10 +304,10 @@ def cmd_unlock(args) -> int:
 def cmd_rescue(args) -> int:
     """制作救砖卡：./s5 rescue <官方 V2.90 的 S5___V29.bin> /Volumes/卡名"""
     if len(args) != 2:
-        print("用法：./s5 rescue <官方 V2.90 的 S5___V29.bin> /Volumes/卡名" + (f"\n{SPACES}" if len(args) > 2 else ""), file=sys.stderr)
+        print(f"用法：{S5} rescue <官方 V2.90 的 S5___V29.bin> {CARD}" + (f"\n{SPACES}" if len(args) > 2 else ""), file=sys.stderr)
         return 2
     from . import rescue
-    print("\n".join(rescue.write_rescue_card(Path(args[1]), Path(args[0]))))
+    print("\n".join(rescue.write_rescue_card(system.volume(args[1]), Path(args[0]))))
     return 0
 
 
@@ -403,21 +410,41 @@ def _said(e: OSError) -> str:
 
 def _plain(text: str) -> str:
     """家目录写成 ~：屏幕上的话常常会原样贴给别人看，不带出用户名。"""
-    return re.sub(re.escape(str(Path.home())) + r"(?![\w.-])", "~", text, flags=re.A)
+    return re.sub(re.escape(str(Path.home())) + r"(?![\w.-])", system.HOME, text, flags=re.A | (re.I if WINDOWS else 0))
+
+
+def _offered() -> dict:
+    """这台电脑上能用的命令。"""
+    away = (MAC_ONLY | NOT_YET if WINDOWS else set()) | (FOR_SOURCE if PACKED else set())
+    return {name: f for name, f in COMMANDS.items() if name not in away}
 
 
 def _not_ready(e: ModuleNotFoundError) -> int:
     """有 .venv，但是没有装全：做到一半停下的，里面可能连 pip 都没有，所以从建 .venv 那一步说起，再做一遍没有坏处。"""
-    print(f"没有完成：还没有装好环境，缺少 {e.name}。在 s5 所在的文件夹里依次运行下面两条，再运行一次同样的命令：\n"
-          "  /usr/bin/python3 -m venv .venv\n  .venv/bin/pip install -r requirements.txt", file=sys.stderr)
+    print(f"没有完成：还没有装好环境，缺少 {e.name}。在 s5 所在的文件夹里依次运行下面两条，再运行一次同样的命令：\n{system.SET_UP}", file=sys.stderr)
     return 1
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
-        print("用法：./s5 <命令>\n")
-        for k, f in COMMANDS.items():
-            print(f"  {k:8s}{f.__doc__}")
+    for said in (sys.stdout, sys.stderr):
+        if WINDOWS and not said.isatty():                   # 存进文件、接到别的程序：Windows 默认的编码写不出中文
+            said.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 2 and PACKED and sys.stdin.isatty():
+        from . import menu
+        return menu.run()
+    return command(sys.argv[1:])
+
+
+def command(argv: list[str]) -> int:
+    """运行一条命令。做不成就说明原因，不甩出 Python 的报错。"""
+    offered = _offered()
+    if not argv or argv[0] not in offered:
+        if argv and argv[0] in COMMANDS:
+            print(f"{argv[0]} 这个命令" + ("用的是苹果的系统功能，只能在 Mac 上用。" if argv[0] in MAC_ONLY else "在 Windows 上还没有做好。" if argv[0] in NOT_YET else "要用源码运行，打包好的 s5.exe 里没有。"), file=sys.stderr)
+            return 1
+        print(f"用法：{S5} <命令>\n")
+        for k, f in offered.items():
+            print(f"  {k:8s}{f.__doc__.replace('./s5', S5).replace('/Volumes/卡名', CARD)}")
         return 2
     try:
         from .camera import CameraError
@@ -432,7 +459,7 @@ def main() -> int:
     except ModuleNotFoundError as e:
         return _not_ready(e)
     try:
-        return COMMANDS[sys.argv[1]](sys.argv[2:])
+        return offered[argv[0]](argv[1:])
     except (BuildError, CatalogError, CardError, CameraError, FilmError, LiveError, LutError, PhoneError, SwiftError) as e:
         print(_plain(f"没有完成：{e}"), file=sys.stderr)
         return 1
@@ -442,7 +469,7 @@ def main() -> int:
         print(_plain(f"没有完成：{_said(e)}"), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\n停下了。正在写卡的话，先在访达里推出它（已经看不到它就不用），把卡重新插一次，再运行一次同样的命令。", file=sys.stderr)
+        print(f"\n停下了。正在写卡的话，先{system.EJECT}（已经看不到它就不用），把卡重新插一次，再运行一次同样的命令。", file=sys.stderr)
         return 130
 
 

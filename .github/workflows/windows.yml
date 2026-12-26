@@ -1,0 +1,60 @@
+# 在真的 Windows 上：编出程序，用虚拟磁盘当存储卡试写卡，打包 s5.exe，再拿打包好的走一遍。
+name: Windows
+on:
+  push:
+    branches: [windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: 1
+      S5_DISKS: ${{ github.workspace }}\build\disks
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/llvm
+          key: ${{ runner.os }}-llvm-${{ hashFiles('tools/get_llvm.py') }}
+      - run: mkdir -p build/log build/disks && pip install -r requirements.txt pyinstaller==6.22.3
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        run: python -m tools.get_llvm
+      - name: 编出程序
+        run: python -m tools.cli build 2>&1 | tee build/log/build.txt && echo "::notice title=程序::$(tr -d '\r' < build/log/build.txt | tr '\n' ' ')"
+      - name: 写卡和 LUT 的测试
+        run: python -m tools.cli test windows lut 2>&1 | tee build/log/test.txt && echo "::notice title=测试::$(tr -d '\r' < build/log/test.txt | grep -E 'test_windows|^跑了' | tr '\n' ' ')"
+      - name: 打包 s5.exe
+        run: python -m tools.pack 2>&1 | tee build/log/pack.txt && echo "::notice title=打包::$(tr -d '\r' < build/log/pack.txt | tail -1)"
+      - name: 拿打包好的 s5.exe 走一遍
+        env:
+          S5_EXE: ${{ github.workspace }}\build\windows\s5.exe
+        run: python -m unittest -v tests.test_windows.Packed 2>&1 | tee build/log/exe.txt && echo "::notice title=s5.exe::$(tr -d '\r' < build/log/exe.txt | tail -3 | tr '\n' ' ')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s5-windows
+          path: build/windows/s5-windows.zip
+          if-no-files-found: error
+      - name: 没有通过的，把最后几行写在结果页上
+        if: failure()
+        run: |
+          last=$(ls -t build/log/*.txt | head -1)
+          python - "$last" <<'PY'
+          import sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read().replace("\r", "")
+          lines = [line for line in text.splitlines() if line.lstrip().startswith(("失败", "跳过"))]
+          for part in ("\n".join(lines), text[-15000:]):
+              print("::error title=" + sys.argv[1].split("/")[-1] + "::" + part.replace("%", "%25").replace("\n", "%0A"))
+          PY

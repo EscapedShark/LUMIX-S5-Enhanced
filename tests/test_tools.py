@@ -24,7 +24,7 @@ from unittest import mock
 
 import catalog
 from tools import camera as usb
-from tools import base, build, card, cli, docs, install, layout, live, lut, rescue, stock, swift, thumb, toolchain
+from tools import base, build, card, cli, docs, install, layout, live, lut, mac, rescue, stock, swift, thumb, toolchain
 from tests.camera import BACK, DOWN, RIGHT, SCRATCH, Camera, PowerCut, program
 from tests.helpers import Cards, camera, choose, settings_file, turn
 from tests.video import FHD, P30, UHD, Sensor
@@ -198,7 +198,7 @@ class MissingCard(unittest.TestCase):
             for name, info, folder in mounted:
                 (volumes / name / folder).mkdir(parents=True)
                 infos[str(volumes / name)] = {"MountPoint": str(volumes / name), "Internal": False, "FilesystemType": "exfat", **info}
-            with mock.patch.object(card, "VOLUMES", volumes), mock.patch.object(card, "_disk", lambda *a: plistlib.dumps(infos[str(a[-1])])):
+            with mock.patch.object(mac, "VOLUMES", volumes), mock.patch.object(mac, "_disk", lambda *a: plistlib.dumps(infos[str(a[-1])])):
                 with self.assertRaises(card.CardError) as e:
                     card.write_luts(volumes / "LUMIX", b"")
             return str(e.exception).replace(t, "")
@@ -219,13 +219,13 @@ class MissingCard(unittest.TestCase):
             right.mkdir()
             if not wrong.exists():
                 self.skipTest("这个磁盘分大小写")
-            with mock.patch.object(card, "_disk", lambda *a: plistlib.dumps({"MountPoint": str(right)})):
+            with mock.patch.object(mac, "_disk", lambda *a: plistlib.dumps({"MountPoint": str(right)})):
                 self.assertRaisesRegex(card.CardError, f"要写成 {right}$", card._check, wrong)
 
     def test_a_folder_is_not_a_card(self):
         """真的 diskutil 对着文件夹时，把错误写在标准输出里，是一整段 XML；标准错误是空的。"""
         said = plistlib.dumps({"Error": True, "ErrorMessage": "Could not find disk", "ExitCode": 1})
-        with tempfile.TemporaryDirectory() as t, mock.patch.object(card, "VOLUMES", Path(t)), mock.patch.object(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=said, stderr=b"")):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(mac, "VOLUMES", Path(t)), mock.patch.object(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=said, stderr=b"")):
             (Path(t) / "NO NAME/DCIM").mkdir(parents=True)
             for folder, right in ((Path(t) / "NO NAME/DCIM", f"'{t}/NO NAME'"), (Path("/usr"), f"{t}/LUMIX")):
                 with self.assertRaises(card.CardError) as e:
@@ -240,7 +240,7 @@ class MissingCard(unittest.TestCase):
         self.assertRaisesRegex(card.CardError, f"现在挂着的卡是 '{disks.insert('LUMIX', OLD)}'，请把命令里的卡名换成它", card._check, disks.volumes / "LUMIX")
 
     def test_a_disk_in_another_format(self):
-        with tempfile.TemporaryDirectory() as t, mock.patch.object(card, "_disk", lambda *a: plistlib.dumps({"MountPoint": t, "Internal": False, "FilesystemType": "apfs"})):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(mac, "_disk", lambda *a: plistlib.dumps({"MountPoint": t, "Internal": False, "FilesystemType": "apfs"})):
             self.assertRaisesRegex(card.CardError, "格式是 apfs.*什么也没有写.*先把要留的拷到电脑上，在相机里格式化，再运行一次同样的命令", card._check, Path(t))
 
     def test_a_name_with_a_space_can_be_pasted(self):
@@ -269,9 +269,9 @@ class BusyCard(unittest.TestCase):
         def users(volume):
             self.asked.append(volume)
             return self.busy.pop(0) if len(self.busy) > 1 else self.busy[0]
-        for name, new in (("_check", lambda volume: self.info), ("_disk", disk), ("ROOT", Path(self.dir.name)), ("BACKUP_ROOT", Path(self.dir.name) / "backup"),
-                          ("_users", users)):
-            patched = mock.patch.object(card, name, new)
+        for thing, name, new in ((card, "_check", lambda volume: self.info), (mac, "_disk", disk), (card, "ROOT", Path(self.dir.name)),
+                                 (card, "BACKUP_ROOT", Path(self.dir.name) / "backup"), (mac, "users", users)):
+            patched = mock.patch.object(thing, name, new)
             patched.start()
             self.addCleanup(patched.stop)
 
@@ -321,8 +321,8 @@ class BusyCard(unittest.TestCase):
 
 class WhoHasItOpen(unittest.TestCase):
     def said(self, text):
-        with mock.patch.object(card.subprocess, "run", lambda *a, **k: mock.Mock(stdout=text)):
-            return card._users(Path("/Volumes/LUMIX"))
+        with mock.patch.object(mac.subprocess, "run", lambda *a, **k: mock.Mock(stdout=text)):
+            return mac.users(Path("/Volumes/LUMIX"))
 
     def test_the_program_and_the_file(self):
         """lsof 在真的卡上的输出：QuickTime 正放着一段视频。"""
@@ -385,7 +385,7 @@ class Disks:
         for name, data in {"build/card/" + layout.PROGRAM_FILE: NEW[layout.PROGRAM_FILE], "build/base/" + card.BASE_FILE: NEW[card.BASE_FILE],
                            "S5___V29.bin": NEW[card.RESCUE_FILE]}.items():
             put(self.root / name, data)
-        for thing, name, new in ((card, "VOLUMES", self.volumes), (card, "BACKUP_ROOT", self.backup), (card, "ROOT", self.root), (subprocess, "run", self.run),
+        for thing, name, new in ((mac, "VOLUMES", self.volumes), (card, "BACKUP_ROOT", self.backup), (card, "ROOT", self.root), (subprocess, "run", self.run),
                                  (time, "strftime", lambda form: f"20261225-{next(seconds)}")):
             patched = mock.patch.object(thing, name, new)
             patched.start()
@@ -912,13 +912,13 @@ class Commands(unittest.TestCase):
     def test_only_the_last_eject_fails(self):
         """解锁只认做完了的安装卡：只差最后推不出来，也要说再来一次。别的卡这时已经能用了，只说装回相机以后怎么做。"""
         for args, again, then in ((("install", self.card), True, "解锁时才认这张卡"), (("card", self.card), False, "要取一次电池"), (("lut", self.cube, self.card), False, "“LUT 开关”")):
-            real, count = card._disk, itertools.count(1)
+            real, count = mac._disk, itertools.count(1)
 
             def disk(*args):
                 if args[0] == "unmount" and next(count) == 2:
                     raise card.CardError("dissented")
                 return real(*args)
-            with mock.patch.object(card, "_disk", disk):
+            with mock.patch.object(mac, "_disk", disk):
                 code, _, err = s5(*args)
             self.assertEqual((code, "只是卡推不出来" in err, "再运行一次同样的命令" in err, then in err), (1, True, again, True), err)
         install.save_ready.assert_not_called()

@@ -1,6 +1,7 @@
 """LUT：换算是否准确；钩子是否只改该改的；最后写进硬件寄存器的是不是我们要的。
 准备参数和写寄存器的都是真实的原厂代码，只有寄存器由模型扮演。"""
 import functools
+import os
 import re
 import shutil
 import struct
@@ -19,7 +20,7 @@ import catalog
 from tests import camera as model, helpers
 from tests.camera import BACK, DOWN, LEFT, OK, RIGHT, UP, VAR, Camera, info
 from tests.helpers import effect, settings, texts, turn
-from tools import base, layout, lut, lut_check, stock, thumb
+from tools import base, layout, lut, lut_check, stock, thumb, toolchain
 
 STAGE = 0x065251C0
 PHOTO, VIEW = 0, 1
@@ -113,6 +114,8 @@ class Convert(unittest.TestCase):
                 high, low = stock.u32(table + 12 * bank + 4), stock.u32(table + 12 * bank + 8)
                 out += [(stock.image()[high + i - stock.BASE] & 63) << 12 | stock.u16(low + 2 * i) for i in range(count)]
             return stock.u32(0x06FD0850 + 12 * number + 8) & 0xFF, out
+        order = [stock.u16(lut.ORDER_AT + 250 * bank + 2 * i) for bank, count in enumerate(lut.BANKS) for i in range(count)]
+        self.assertEqual([(y * 9 + b) * 9 + r for y, b, r in lut.nodes()], order, "点位的次序是算出来的，要和原厂的表一样")
         kind, table = words(1)
         self.assertEqual(kind, 5)
         plain = [w == sum(min(63, 8 * at) << s for at, s in zip(node, (12, 6, 0))) for node, w in zip(lut.nodes(), table)]
@@ -187,11 +190,13 @@ class Convert(unittest.TestCase):
                         self.assertLess(off[0] - off[1], 11, (item.name, rgb))
 
     def test_the_stored_results_are_what_the_converter_gives(self):
-        """改了算法却忘了改版本号，入库的就还是旧结果。挑三个从头算一遍。"""
+        """改了算法却忘了改版本号，入库的就还是旧结果。挑三个从头算一遍。
+        各种系统的数学库最后一位不一样，正好在两格中间的那些会差一格（见过不到百分之一），这不算算法变了。"""
         for n in (0, 3, len(catalog.LUTS) - 1):
             item = catalog.LUTS[n]
-            fresh = lut.convert((lut.BUILTIN / item.file).read_text(encoding="utf-8"), item.vlog)
-            self.assertEqual(fresh.pack(), record(n).pack(), item.name)
+            fresh, kept = (struct.unpack(f"{lut.RECORD.size}b", x.pack()) for x in (lut.convert((lut.BUILTIN / item.file).read_text(encoding="utf-8"), item.vlog), record(n)))
+            off = [abs(a - b) for a, b in zip(fresh, kept)]
+            self.assertEqual((fresh[:10], max(off) <= 1, sum(off) <= len(off) // 50), (kept[:10], True, True), (item.name, sum(off)))
 
     def test_a_v_log_lut_is_usable(self):
         """V-Log 转 709：反差很大，9 个点表示不了那么准，但要在可用的范围内。"""
@@ -954,7 +959,7 @@ class Inserted(unittest.TestCase):
 
     @classmethod
     def run_there(cls, *args) -> str:
-        r = subprocess.run([sys.executable, *args], cwd=cls.root, capture_output=True, encoding="utf-8")
+        r = subprocess.run([sys.executable, *args], cwd=cls.root, capture_output=True, encoding="utf-8", env={**os.environ, "S5_LLVM": str(toolchain.LLVM)})
         assert r.returncode == 0, r.stdout + r.stderr
         return r.stdout
 

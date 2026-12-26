@@ -17,9 +17,10 @@ import struct
 import zlib
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import product
 from pathlib import Path
 
-from . import font, layout, stock
+from . import font, layout
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILTIN = ROOT / "luts"                         # 内置 LUT 的 .cube
@@ -44,11 +45,14 @@ class LutError(RuntimeError):
 
 @lru_cache(maxsize=1)
 def nodes() -> tuple:
-    """硬件存放次序里，每个位置对应哪个点 (Y, Cb, Cr)，各为 0..8。"""
-    out = [stock.u16(ORDER_AT + 250 * bank + 2 * i) for bank, count in enumerate(BANKS) for i in range(count)]
-    if sorted(out) != list(range(NODES)):
-        raise LutError("原厂镜像里的点位次序表不对")
-    return tuple((n // 81, n // 9 % 9, n % 9) for n in out)
+    """硬件存放次序里，每个位置对应哪个点 (Y, Cb, Cr)，各为 0..8。
+
+    按三个数的奇偶分成 8 组，这样插值用到的 8 个点总在不同的组里，一次就能都取出来。每组里先放三个数都不到 8 的，再放有 8 的：
+    先是只有一个的，次序是 Y、Cb、Cr，再是有两个的、三个的。测试拿它和原厂镜像里的次序表（ORDER_AT）比过，一个不差。"""
+    def place(p):
+        edge = [v == SIDE - 1 for v in p]
+        return [v % 2 for v in p], sum(edge), [not e for e in edge], p
+    return tuple(sorted(product(range(SIDE), repeat=3), key=place))
 
 
 # ---- .cube -----------------------------------------------------------------
