@@ -8,7 +8,7 @@
 
 ## 用 s5.exe
 
-1. 从[发布页](https://github.com/EscapedShark/LUMIX-S5-Enhanced/releases)下载 `s5-windows.zip`，解压，双击里面的 `s5.exe`。它没有签名，第一次打开时 Windows 可能说“已保护你的电脑”：点“更多信息”，再点“仍要运行”。没有“仍要运行”的，是 Windows 11 开着“智能应用控制”，它不让没有签名的程序运行：换一台电脑，或者用 Mac。
+1. 现在还没有正式发布，先用自动打包的：登录 GitHub，打开[自动测试的页面](https://github.com/EscapedShark/LUMIX-S5-Enhanced/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess)，点最上面的一条，在页面最下面的 Artifacts 里点 `s5-windows.zip`。下载以后解压，双击里面的 `s5.exe`。它没有签名，第一次打开时 Windows 可能说“已保护你的电脑”：点“更多信息”，再点“仍要运行”。没有“仍要运行”的，是 Windows 11 开着“智能应用控制”，它不让没有签名的程序运行：换一台电脑，或者用 Mac。
 2. 把相机的卡插进读卡器，按回车，等它列出这张卡。
 3. 输入数字选要做什么，照着提示走。LUT 和固件文件直接拖进窗口就行；LUT 一次拖一个，或者放进一个文件夹再拖。
 4. 看到“卡已推出”再拔卡。写着“还没有弹出”的，先在资源管理器里右键它的盘符，选“弹出”。同一张卡接着做别的，要拔下来重新插一次。
