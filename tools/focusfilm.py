@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import swift
-from .focuslog import WARMING, Clip, Log, answers, clear, depth, f_number, facts, gait, head_ratio, heading, lapses, median, microns, movies, runs, searching, spread, standing, starts, swing, together, walked
+from .focuslog import WARMING, Clip, Log, answers, clear, depth, f_number, facts, gait, head_ratio, head_size, heading, lapses, median, microns, movies, runs, searching, spread, standing, starts, swing, together, walked
 
 ROOT = Path(__file__).resolve().parent.parent
 MOVIES = {".mov", ".mp4"}
@@ -327,7 +327,7 @@ def fill(p, scale: float | None) -> tuple[list, list]:
                 if sizes[j] is None and f.face and f.kind == 0 and f.box:
                     sizes[j] = f.box / scale
                 elif sizes[j] is None and f.head_w:
-                    sizes[j] = min(f.head_w, f.head_h) * 0.75 / head / scale
+                    sizes[j] = head_size(f) / head / scale
     short = lambda gone: [(a, b) for value, a, b in runs(gone) if value and 0 < a and b < len(gone) and b - a <= p.film.fps / 2]
     for a, b in short([s is None for s in sizes]):
         for j in range(a, b):

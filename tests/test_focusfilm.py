@@ -35,7 +35,7 @@ def movie(frames, scale=24000, tick=1001) -> bytes:
 
 
 class Shoot:
-    """照拍摄表拍几段：记录合成一份，存成表格；每段一个录像文件（只有文件头），和造出来的逐帧的脸。off 是每段每一帧离对准真的有几格。every：传感器读几帧，录像里才有一帧。film 是造脸时别的几样，见 Take.film。"""
+    """拍几段：记录合成一份，存成表格；每段一个录像文件（只有文件头），和造出来的逐帧的脸。off 是每段每一帧离对准真的有几格。every：传感器读几帧，录像里才有一帧。film 是造脸时别的几样，见 Take.film。"""
     def __init__(self, folder, *takes, seed=1, every=1, **film):
         self.folder, self.off, self.takes, clips = Path(folder), [], [], []
         for i, (cls, values, metres, end, more) in enumerate(takes):
@@ -422,7 +422,7 @@ class Aligned(unittest.TestCase):
     def test_where_the_size_comes_from(self):
         """每一帧脸有多大、有没有脸：先看录像里找到的，再看相机的人脸框，再看人头框；两边都没有，半秒以内连起来，更久的就不知道。只有人头框的，不算有脸。"""
         face, head = lambda k: k < 60 or 68 <= k < 80 or k >= 200, lambda k: k < 120 or 126 <= k < 150 or k >= 200
-        clip = made(240, face=lambda k: int(face(k)), box=99, head_w=lambda k: 200 if head(k) else None, head_h=lambda k: (128 if face(k) or k < 80 else 140) if head(k) else None)
+        clip = made(240, face=lambda k: int(face(k)), box=99, head_w=lambda k: (128 if face(k) or k < 80 else 140) if head(k) else None, head_h=lambda k: 90 if head(k) else None)
         found = [60.0 if k < 50 or k >= 200 else None for k in range(240)]
         p = SimpleNamespace(clip=clip, film=focusfilm.Film("P1.MOV", 24, found, [1.0 if size else None for size in found], 0), at=list(range(240)), by=0, box_late=0)
         sizes, shown = focusfilm.fill(p, 1.5)
@@ -510,6 +510,12 @@ class Command(unittest.TestCase):
             self.assertEqual([cli.cmd_focus(a) for a in ([], ["a.csv"], ["a.bin", "b"])], [2, 2, 2])
         with self.assertRaisesRegex(focusfilm.FilmError, "没有 /nowhere 这个文件夹"):
             cli.cmd_focus(["a.csv", "/nowhere"])
+        with tempfile.TemporaryDirectory() as d:                # 三种表格的名字开头都一样，容易拿错
+            for name in ("对焦-每段.csv", "对焦-P1000001-脸.csv"):
+                (Path(d) / name).touch()
+            for name, lacks in (("对焦-每段.csv", "对焦-每段-每段.csv"), ("对焦-P1000001-脸.csv", "对焦-P1000001-脸-每段.csv"), ("没有.csv", "没有.csv、没有-每段.csv")):
+                with self.assertRaisesRegex(focusfilm.FilmError, f"^没有找到 {lacks}。要写的是 ./s5 cam 存下的逐帧那一份，"):
+                    cli.cmd_focus([f"{d}/{name}", d])
 
     def test_the_face_finder_reads_a_real_movie(self):
         """编译 face.swift，拿一小段真的录像跑通。里面没有人脸，所以每一帧都是没有找到。"""

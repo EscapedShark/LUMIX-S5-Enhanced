@@ -239,7 +239,7 @@ BRIEF = 1000                                                    # 毫秒。漏�
 WARMING = 2000                                                  # 毫秒。刚开录这么久，估距本来就没有答案
 HALVES, MORE = (65, 100), 15                                    # 微米。台架假设 f/2.8 时离焦这么多，两种滤镜的清晰度各掉一半；half_sharp 在台架上量出来的，约多这么多
 STEADY = 43                                                     # 光圈读到的数差这么多以内，算没有变：六分之一档。镜头报的数自己会跳
-KEPT = 4096                                                     # 相机留得住最后几帧
+KEPT = 3840                                                     # 相机留得住最后几帧
 
 
 def f_number(aperture: int) -> float: return 2 ** (aperture / 512)
@@ -325,9 +325,14 @@ def renewed(clip: Clip) -> tuple[int, int]:
     return sum(a != b for a, b in kept), len(kept)
 
 
+def head_size(f) -> float:
+    """人头框折算成脸有多大。和追焦里一样只看宽：人走到跟前，头顶出了画面，高会给切短。"""
+    return f.head_w * 0.75
+
+
 def head_ratio(clip: Clip) -> tuple[float, float, int] | None:
-    """人头框照相机的办法折算成脸，是人脸框的几倍：（中位，散多少，几帧）。只看两样都是当时认出来的帧。"""
-    got = [min(f.head_w, f.head_h) * 75 // 100 / f.box for f in clip.frames if f.face and f.kind == 0 and f.box and f.head_w]
+    """人头框折算成脸，是人脸框的几倍：（中位，散多少，几帧）。只看两样都是当时认出来的帧。"""
+    got = [head_size(f) / f.box for f in clip.frames if f.face and f.kind == 0 and f.box and f.head_w]
     return (median(got), spread(got), len(got)) if len(got) >= 24 else None
 
 
@@ -533,8 +538,9 @@ def stuck(clip: Clip) -> list[str]:
             if swung >= 3:
                 out.append(f"第 {F[a].ms / 1000:.1f} 秒起，锁在糊的地方 {length(F, a, b) / 1000:.1f} 秒，在那以前追焦来回推了 {swung + 1} 次：是甩过了头")
     for yes, a, b in runs([f.on and not f.told for f in F]):
-        if yes and length(F, a, b) >= 3000:
-            out.append(f"第 {F[a].ms / 1000:.1f} 秒起，追了 {length(F, a, b) / 1000:.1f} 秒，估距一直没有核对完，只照着框走")
+        led = sum(length(F, k, k + 1) for k in range(a, b) if F[k].face or F[k].head_w)     # 脸和头都认不出时也还算在跟，可是没有框带着走，追焦已经放手，在等他回来
+        if yes and led >= 3000:
+            out.append(f"第 {F[a].ms / 1000:.1f} 秒起，追了 {led / 1000:.1f} 秒，估距一直没有核对完，只照着框走")
     return out
 
 
@@ -574,7 +580,7 @@ def checks(clips: list) -> list[str]:
         steps += [abs(b.lens - a.lens) for a, b, s in zip(F, F[1:], still) if s and a.wobble and b.wobble]
     fit = wobble(clips)
     if fit and len(steps) >= 24:
-        kind = "和台架一样" if 0.8 <= fit.wide <= 1.2 else "只有台架的一半，台架的微动要减半，门槛全部重定" if 0.35 <= fit.wide <= 0.65 else "和台架对不上"
+        kind = "和模拟的一样" if 0.8 <= fit.wide <= 1.2 else "只有模拟的一半，模拟里的微动要减半，门槛全部重定" if 0.35 <= fit.wide <= 0.65 else "和模拟的对不上"
         out.append(f"微动幅度：人站着时相邻两帧差 {median(steps):.0f} 格，{median(steps) / one:.1f} 个焦深" + (f"，{median(steps) * microns(clips[0]):.0f} 微米" if av else "")
                    + f"；往两边各走命令的 {fit.wide:.2f} 倍（1 倍对，0.5 倍是只走半个），{kind}。中心照命令走 {fit.middle:.2f} 倍，晚 {fit.late} 帧")
     elif clips[0].lens_kind not in STEPPERS:
@@ -587,7 +593,7 @@ def checks(clips: list) -> list[str]:
     out.append(f"焦距：三处是 {three} 毫米，它的若干倍是 {times}，{f'有 {zoomed} 帧当作在变焦' if zoomed else '没有当作在变焦'}。三处一样、整数倍、没有变焦才对")
     half = [half_sharp(clips, name) for name in ("sharp", "fine")]
     if any(half) and av:
-        out.append("清晰度掉一半：离焦 " + "、".join(f"{h * microns(clips[0]):.0f} 微米" if h else "没有糊到那么多" for h in half) + "，两种滤镜。照台架的假设，这样量出来应当是 " + "、".join(f"{b * f_number(av) / 2.8 + MORE:.0f}" for b in HALVES) + " 上下")
+        out.append("清晰度掉一半：离焦 " + "、".join(f"{h * microns(clips[0]):.0f} 微米" if h else "没有糊到那么多" for h in half) + "，两种滤镜。照模拟时的假设，这样量出来应当是 " + "、".join(f"{b * f_number(av) / 2.8 + MORE:.0f}" for b in HALVES) + " 上下")
     else:
         out.append("清晰度掉一半：没有糊到那么多，或者估距的答案太少，看不出来")
     return out
@@ -609,7 +615,7 @@ def troubles(clip: Clip) -> tuple[list[str], list[str]]:
     named = float(RATES[clip.rate]) if clip.rate < len(RATES) else 0
     double = len(F) > 48 and named and abs(fps / named - 2) < 0.1
     say(double, f"传感器每秒读 {fps:.0f} 帧，是录像的两倍，每读一帧都对一次焦：相机只留得住最后 {KEPT / max(1, fps):.0f} 秒。画质改成 4K，图像区域改成全画幅，就是每秒 {named:.0f} 帧（1080p、APS-C、逐像素都会读两倍）", fix)
-    say(not clip.aperture, "光圈读到 0：镜头没有报光圈，原厂对焦时就当它是 f/1.0，不能拿来和台架比。关机，把镜头取下来重新装一次再试；还是 0 也照拍", fix)
+    say(not clip.aperture, "光圈读到 0：镜头没有报光圈，原厂对焦时就当它是 f/1.0，不能拿来和电脑上的模拟比。关机，把镜头取下来重新装一次再试；还是 0 也照拍", fix)
     say(clip.aperture and not clip.widest, "镜头最大的光圈读到 0：焦深只好当成现在这档光圈的，光圈没有开到最大的话，“清楚”的门槛就偏严")
     say(clip.aperture and clip.widest - clip.aperture > STEADY, f"镜头最大的光圈读到 f/{f_number(clip.widest):.1f}，比现在的 f/{f_number(clip.aperture):.1f} 还小：读错了地方，焦深、“清楚”的门槛都别信")
     say(clip.aperture and high - low > STEADY, "光圈中途变过：曝光改用 M 档，光圈才固定得住", fix)
@@ -618,7 +624,7 @@ def troubles(clip: Clip) -> tuple[list[str], list[str]]:
     say(clip.areas not in (8, 0x19), f"对焦区域不是人脸识别（编号 {clip.areas}）：改成人脸识别", fix)
     say(clip.mode != 5, f"对焦方式不是 AFC（编号 {clip.mode}）：拨到 AFC", fix)
     say(not ran, "整段连续对焦都没有在跑，焦深、行程是开录以前读到的。有意锁住焦点拍的，就是这样；不然把“连续AF”打开，拨到 AFC，松开 AF LOCK", fix)
-    say(clip.speed != 5 or clip.sensitivity != 3, f"录像的对焦速度、灵敏度不是 0，是 {clip.speed - 5:+d} 和 {clip.sensitivity - 3:+d}：在“AF 自定义设置（视频）”里都改成 0，台架是按 0 算的", fix)
+    say(clip.speed != 5 or clip.sensitivity != 3, f"录像的对焦速度、灵敏度不是 0，是 {clip.speed - 5:+d} 和 {clip.sensitivity - 3:+d}：在“AF 自定义设置（视频）”里都改成 0，电脑上是按 0 模拟的", fix)
     if clip.lens_kind not in STEPPERS and sum(f.state != LOCKED for f in ran) >= 24 and not any(f.state == WOBBLING for f in ran):
         why = "快门比一帧还慢，原厂就不微动，追焦也不起作用。快门调到 1/100 这样快" if clip.exposure > 1 else "传感器每秒读超过 60 帧，原厂就不微动，追焦也不起作用。换成 24p" if fps > 62 else ""
         say(True, "整段没有微动过：" + (why or f"对焦状态是 {'、'.join(str(s) for s in sorted({f.state for f in ran}))}，原厂对这支镜头用的是别的办法，追焦帮不上"), fix if why else note)
@@ -633,7 +639,7 @@ def troubles(clip: Clip) -> tuple[list[str], list[str]]:
     say(elsewhere >= 0.01 and clip.lens_kind not in STEPPERS, f"对焦看的有 {100 * elsewhere:.0f}% 不是第 0 区，追焦却只看第 0 区的清晰度")
     say(len(F) > 48 and named and not double and abs(fps / named - 1) > 0.1, f"每秒记了 {fps:.1f} 帧，规格却是 {named:g}：不是每一帧都对焦，或者有漏掉的")
     say(any(f.dt >= 255 for f in F[1:]), f"中间断过，最长 {max(f.dt for f in F[1:] or F) / 1000:.1f} 秒")
-    say(clip.lens_kind not in (MODELLED, *STEPPERS), f"这支镜头是种类 {clip.lens_kind}，台架没有照它做过，下面的核对不一定成立")
+    say(clip.lens_kind not in (MODELLED, *STEPPERS), f"这支镜头是种类 {clip.lens_kind}，电脑上没有模拟过，下面的核对不一定成立")
     say(clip.lens_kind == 1, "这种镜头原厂不算焦深，一格当成 1 微米来算，下面的焦深、微米都靠不住")
     say(halt := halted(clip), halt)
     say(not clip.whole, "焦距、焦深变得太多，前面的变化盖掉了：这一段里，焦深、焦距、行程那几列前面的数不准，“清楚”的门槛也可能不对，判断重算不了")
@@ -662,14 +668,14 @@ def roll(log: Log) -> list[str]:
 def summary(log: Log) -> list[str]:
     """每段几行。"""
     if not log.made:
-        return ["对焦记录：没有。先打开“录像 → 对焦记录”，再录像；读出来以前不能取电池"]
+        return ["对焦记录：没有。打开以后录像才会记；读出来以前取过电池，也就没有了"]
     held = sum(len(c.frames) for c in log.clips)
     gone = f"最早的 {log.total - held:,} 帧已经被盖掉了" if log.total > held else "都还在"
     out = [f"对焦记录：一共 {log.made} 段，{log.total:,} 帧，{gone}"]
     if log.made > len(log.clips):
         out.append(f"  只留着最后 {len(log.clips)} 段")
     wrong = [c for c in log.clips if c.lens_kind in STEPPERS and any(f.state == WOBBLING for f in c.frames)]
-    if wrong:                                                   # 只有代码依据，从来没有在相机上看过，所以大声说
+    if wrong:                                                   # 依据是代码，和相机上看过的一小段，所以大声说
         out += ["", f"！！！第 {'、'.join(str(c.number) for c in wrong)} 段：种类 {wrong[0].lens_kind} 的镜头录像时微动了（{sum(f.state == WOBBLING for c in wrong for f in c.frames)} 帧）。照原厂代码推，它从来不微动：这一条推错了，人脸追焦对它也起作用，开着追焦的几段要补拍"]
     for c in log.clips:
         F, told = c.frames, facts(c)
@@ -702,5 +708,5 @@ def summary(log: Log) -> list[str]:
         out += [f"  要改：{line}" for line in fix] + [f"  注意：{line}" for line in (*note, *(stuck(c) if F else ()))]
     for clips in together([c for c in log.clips if c.frames]):
         told = facts(clips[0])
-        out += ["", f"核对台架的假设，{told['镜头']}、{told['光圈'] if clips[0].aperture else '光圈读到 0'}，第 {'、'.join(str(c.number) for c in clips)} 段合起来看：", *(f"  {line}" for line in checks(clips))]
+        out += ["", f"核对电脑上模拟时的假设，{told['镜头']}、{told['光圈'] if clips[0].aperture else '光圈读到 0'}，第 {'、'.join(str(c.number) for c in clips)} 段合起来看：", *(f"  {line}" for line in checks(clips))]
     return out

@@ -967,6 +967,45 @@ class Halfway(unittest.TestCase):
         self.assertTrue(flags(c)["save_failed"])
         self.assertEqual(on_card(c.card["A"]), {**NO_SETTINGS, "video.hdmi": 1})
 
+    def test_nor_a_backup_that_cannot_be_read_right_now(self):
+        """接触不良：写以前看的时候，备份正好读不出来，接着写又在一半出错。先前看到过只剩它完整，它就还要在。"""
+        for before, how in itertools.product(("写到一半", "取过电池", "重新读取"), ("打不开", "读出错")):
+            with self.subTest(before=before, how=how):
+                if before == "写到一半":
+                    c, cards = self.torn()
+                elif before == "取过电池":
+                    c = Camera({FILE: b"", BACKUP: settings_file({"video.hdmi": 1})})
+                    cards = Cards(c, "A")                       # 一载入就要补写，先让它写不进
+                    c.load()
+                else:
+                    c = camera({"video.hdmi": 1})
+                    c.card["A"] |= {BACKUP: c.card["A"][FILE], FILE: b"video.unlimited = 1\n"}
+                    cards = Cards(choose(c, "reload"))
+                    c.key(BACK)
+                cards.locked, cards.half = "", [("A", BACKUP), ("A", FILE)]
+                if how == "打不开":
+                    c.on_fs_open = lambda a: 0xA40C if (c.text(a[2]), a[3] & 0xFFFF) == (BACKUP, 1) else cards.open(a)
+                else:
+                    c.on_fs_read = lambda a: 0xA401 if c.open_files[a[0]][1] == BACKUP else Camera.on_fs_read(c, a)
+                choose(c, "save")
+                self.assertTrue(flags(c)["save_failed"])
+                self.assertEqual(on_card(c.card["A"]), {**NO_SETTINGS, "video.hdmi": 1})
+
+    def test_only_what_is_on_the_card_now_counts(self):
+        """插着的卡也许换过，卡槽 2 的载入时没有看过：以前的事不算数。原来有一份完整的，写到一半出错以后还有。"""
+        whole, torn = settings_file({"video.hdmi": 1}), b"video.hdmi = 1\n"
+        for slot, files, reload in itertools.product("AB", ({FILE: whole}, {FILE: whole, BACKUP: torn}, {FILE: torn, BACKUP: whole}), (False, True)):
+            with self.subTest(slot=slot, files=files, reload=reload):
+                c = camera({"video.unlimited": 1})
+                if reload:                                      # 原来那张在电脑上改坏了，没有读成
+                    c.card["A"] |= {BACKUP: c.card["A"][FILE], FILE: torn}
+                    back_to_live_view(choose(c, "reload"))
+                c.card[slot] = {layout.PROGRAM_FILE: program(), **files}
+                Cards(c, half=[(slot, BACKUP), (slot, FILE)])
+                choose(c, "save")
+                self.assertTrue(flags(c)["save_failed"])
+                self.assertEqual(on_card(c.card[slot]), {**NO_SETTINGS, "video.hdmi": 1})
+
     def test_a_whole_txt_is_not_torn_any_more(self):
         """只有 TXT、没有备份的卡：重新读取过，或者补写前看过，知道它是完整的，就又从备份写起。"""
         for reload in (True, False):

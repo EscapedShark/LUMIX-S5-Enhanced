@@ -215,8 +215,10 @@ def report(read) -> str:
     build = build.split(b"\0")[0].decode()
     other = other_version(read)
     lines.append(f"程序：{build}，" + (f"{other}：不是同一版，下面的解读可能对不上" if other else "和电脑上的源码是同一版"))
+    if other:                                   # 升级以后来看的，多半是这两样，用不着换源码
+        lines.append(f"刚换过程序的话，先看两样：取过电池没有（取出约 10 秒再装上），卡槽 {2 if drive else 1} 那张卡换了没有")
     if bytes_ != size:
-        return "\n".join(lines + [f"诊断区大小不同（相机 {bytes_}，本地 {size}），请切换到对应的源码版本再读"])
+        return "\n".join(lines + [f"诊断区大小不同（相机 {bytes_}，本地 {size}），解不开。真要看这一版，再切换到对应的源码版本来读"])
 
     try:
         lines.append(view(read))
@@ -266,4 +268,7 @@ def report(read) -> str:
         else:
             text = " ".join(f"{x:,}" for x in v)
         lines.append(f"  {note}：{text}")
-    return "\n".join([*lines, "", *focuslog.summary(focuslog.read(read))])
+    log, on = focuslog.read(read), keep[8 + [s.key for s in catalog.SETTINGS].index("focus.log")]
+    if on or log.made:                                                          # 平时不开它，没有用过的人不用知道
+        lines += ["", *focuslog.summary(log)]
+    return "\n".join(lines)

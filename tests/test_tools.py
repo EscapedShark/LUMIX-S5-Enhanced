@@ -159,6 +159,17 @@ class Report(unittest.TestCase):
         for data, why in ((whole[:9000] + bytes([whole[9000] ^ 1]) + whole[9001:], "主程序校验不符"), (whole[:20000], "主程序没有读完")):
             self.assertRegex(usb.report(Camera({layout.PROGRAM_FILE: data}).load().read), f"程序没有载入（卡槽 1），错误：{why}$")
 
+    def test_the_program_was_just_replaced(self):
+        """升级以后来看，版本对不上，多半是还没有取电池，或者载入程序的那个卡槽里还是旧的：先说这两样，不能只叫人去换源码。"""
+        for slot, size in itertools.product("AB", (None, 3608)):            # 诊断区一样大；1.0.0 的小一些，解不开
+            c = Camera(with_program=False)
+            c.card[slot] = {layout.PROGRAM_FILE: program()}
+            self.assertNotIn("刚换过程序的话", usb.report(c.load().read))
+            if size:
+                c.w32(layout.DIAG_AT + 4, size)
+            with mock.patch.object(build, "build_id", lambda: "9.9"):
+                self.assertRegex(usb.report(c.read), rf"不是同一版，.*\n刚换过程序的话，先看两样：取过电池没有（取出约 10 秒再装上），卡槽 {'AB'.index(slot) + 1} 那张卡换了没有\n")
+
 
 class Jpeg(unittest.TestCase):
     """底座里留有一处 JPEG 回调。相机拍照不经过它，我们也不用它。"""
@@ -632,12 +643,13 @@ class Backup(unittest.TestCase):
         self.assertEqual((inside(first), inside(second)), ({layout.PROGRAM_FILE: b"previous", layout.SETTINGS_FILE: b"1"}, {layout.SETTINGS_FILE: b"2"}))
 
     def test_a_card_that_would_lose_the_settings_is_pointed_out(self):
-        """照着最后一句去取电池：没有设置文件的卡，会让全部设置回到默认；刚写上程序的卡，会用回上面以前的设置。平常升级的不啰嗦。"""
+        """照着最后一句去取电池：没有设置文件的卡，会让全部设置回到默认；刚写上程序的卡，会用回上面以前的设置。平常升级的不啰嗦。
+        从 1.0.0 升级的，插在另一个卡槽里按“保存设置”，也说“设置已保存”，却没有存到这张上，所以要说插在哪里。"""
         for files, said in (((), "没有设置文件"), ((layout.PROGRAM_FILE,), "没有设置文件"), ((layout.SETTINGS_FILE,), "原来没有程序"), ((layout.SETTINGS_BACKUP,), "原来没有程序"),
                             ((layout.OLD_SETTINGS_FILE,), "原来没有程序"), ((layout.PROGRAM_FILE, layout.SETTINGS_FILE), "")):
             with self.subTest(files):
                 last = card.write(self.disks.insert("LUMIX", dict.fromkeys(files, b"1")))[-1]
-                self.assertEqual(("先在“本机”页按一次“保存设置”" in last, said in last), (bool(said), True), last)
+                self.assertEqual(("把它插进原来那张卡的卡槽，取电池以前先在“本机”页按一次“保存设置”" in last, said in last), (bool(said), True), last)
 
     def test_nothing_was_ever_backed_up(self):
         lines = card.write(self.disks.insert("LUMIX", {layout.PROGRAM_FILE: NEW[layout.PROGRAM_FILE]}))

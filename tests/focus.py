@@ -6,8 +6,9 @@
 这里按原厂读取的格式把答案填好，答案带着误差。
 清晰度随离焦怎样下降、估距有多准、人脸框抖多少、晚多少，都是假设，不是实测。所以这里只能说明“按这样的假设，跟得上、
 不添乱”，不能当成实机的效果。实机上录一段，用 ./s5 cam 对焦.csv 取出逐帧记录，才能核对这些假设。
+脸框抖多少，相机上只看过十几秒：人坐着不动，隔 85 毫秒的两次差近 4%，合这里的 jitter=0.03，默认的 0.015 偏小。照 0.03 量，走近、走远时清楚的时间少两个百分点。
 
-python -m tests.focus 把 SCENES 里的每个场景都录六遍，打印原厂和我们各有多少时间是清楚的。"""
+.venv/bin/python -m tests.focus 把每个场景都录六遍，打印原厂和我们各有多少时间是清楚的：先是换镜头、换帧率，再是相机漏认脸。"""
 import ctypes
 import math
 import random
@@ -31,6 +32,11 @@ USABLE = 0x090C6311                                     # 上一格画面能用�
 BLUR = 65, 100                                          # f/2.8 时离焦多少微米，两种滤镜各剩一半
 DEPTH, DEPTH_WHO, DEPTH_NEWEST, DEPTH_ASKED = 0x08C7A6E8, 0x08C8D634, 0x08AA04B0, 0x08AA04B1       # 估距的答案，轮流放在 7 个地方；是谁问的；最新的、最后问的是第几个
 DEPTH_SIZE, DEPTH_STEP, DEPTH_ERROR = 2773 * 4, 60, 0.35                                            # 一份答案多少字节；它的一格是多少微米；误差多少格
+SMOOTH, TRACK = 0x067B41CC, 0x067031C8                  # 原厂的两步：平滑人脸引擎的结果；跟踪，选主角，写人脸框
+SMOOTHED, NETWORK, NETWORK_NEW = 0x08CE6EE4, 0x08D0E7C0, 0x08D0E6C4      # 平滑以后的脸；神经网络认出的身体和头；有没有新的
+NETWORK_EACH = 1 / 12                                   # 网络至少隔多少秒才有新的结果。相机上待机时每秒 12 次，录 50p 时 10 次
+ALL = "脸头身"
+UPRIGHT = 900, 0, 1                                     # 相机竖着拿：左右倾斜 90 度，俯仰 0，0.1 度；原厂照左右倾斜算的方向，1、3 是竖着
 
 
 def focus(metres, focal=50):
@@ -41,6 +47,11 @@ def focus(metres, focal=50):
 def estimate(r, off):
     """该再走 off 格的时候，估距说多少格。r 是这一遍的随机数。"""
     return off + r.gauss(0, DEPTH_ERROR)
+
+
+def held_upright(_, pitch, way):
+    """相机竖着拿，人就横在画面里。镜头朝着正下、正上时，原厂说的方向不算数，照横着拿的来。"""
+    return way % 2 == 1 and abs(pitch) < 700
 
 
 def path(*points):
@@ -145,7 +156,7 @@ class Shot:
         c.w8(DEPTH_ASKED, i := (c.r8(DEPTH_ASKED) + 1) % 7)
         who, = struct.unpack("<I", self.uc.mem_read(self.uc.reg_read(UC_ARM_REG_R0), 4))        # 请求的头一个数，算完照抄在答案旁边（0x0659C176）：原厂只认自己问的
         still = there == self.past[-2][0]       # 比的是前两格画面。锁定时原厂也问，镜头却没有动：两格糊得一样，只会说正好
-        self.asked.append((i, who, there, there if still else self.want((self.n - 2) / self.fps)))
+        self.asked.append((i, who, there, there if still else self.aim((self.n - 2) / self.fps)))
         return 0
 
     def _answer_depth(self):
@@ -228,8 +239,12 @@ class Shot:
             self.going = None
         return (start + self.lens) / 2, self.lens, self.going is not None
 
+    def aim(self, t):
+        """对焦的那一块画面里的东西，镜头在哪里才清楚。"""
+        return self.want(t)
+
     def _sharpness(self, lens, t):
-        off, left = lens - self.want(t), self.detail(t)
+        off, left = lens - self.aim(t), self.detail(t)
         talk = 1 + self.talk * math.sin(7 * t + self.phase) * math.sin(2.3 * t + self.phase)
         return [int(300 + 8000 * (floor + (1 - floor) * talk * part * (1 + self.random.gauss(0, 0.004)) / (1 + (off / blur) ** 2)))
                 for blur, part, floor in zip(self.blur, (left, (1 + left) / 2), (self.floor, self.floor / 2))]      # 细节多少、噪点多少，都是对细的那种滤镜影响更大
@@ -241,6 +256,14 @@ class Shot:
             size = 160 * self.optics / (self.metres(then) * 1000) / 36 * 320 * self.wrong(then) * (1 + self.breath * (self.middle - INFINITY) / 1700)
             self.seen = round(size * (1 + self.random.gauss(0, self.jitter))) if self.face(t) else 0
         return self.seen
+
+    def _see(self, t):
+        """对焦以前先认人，把人脸框写到对焦来读的地方。"""
+        box = self._detector(t)
+        self.c.w8(VAR["face_seen"], box > 0)
+        self.c.w8(VAR["person"], 0 if box else 255)         # 主角是第几个
+        if box:
+            self.c.write(VAR["face_box"], struct.pack("<3H", 160, 120, box))
 
     @property
     def middle(self): return self.lens if self.middle_at is None else self.middle_at
@@ -262,10 +285,7 @@ class Shot:
         c.w32(VAR["tick_ms"], int(self.ms))
         c.w16(0x090C6700, self.focal)           # 焦距，毫米。原厂和开始对焦时的比，不一样就当作在变焦
         c.w16(0x090C61EC, self.focal)           # 也是焦距。原厂乘上几倍、几十倍（0x0661EBEA），去比镜头说自己对着多远
-        box = self._detector(t)
-        c.w8(VAR["face_seen"], box > 0)
-        if box:
-            c.write(VAR["face_box"], struct.pack("<3H", 160, 120, box))
+        self._see(t)
         self.call(EACH_FRAME)
         self.path.append((t, self.middle, self.middle - self.want(t)))
         self.past = self.past[1:] + [self._travel()]
@@ -289,6 +309,89 @@ class Shot:
         return longest / self.fps
 
 
+class Tracked(Shot):
+    """人脸框由真实的原厂代码算出来：平滑、跟踪、选主角，认不出以后旧框留多久。扮演的只剩识别这一次认出了什么：人脸引擎，还有认头、认身体的神经网络。
+    脸丢了怎么办，都要在这里看：Shot 里的框说没有就没有了，原厂其实先换成人头框，头也没有就把旧框再留一会儿。
+
+    sees(秒, 糊成几倍) 是那一格画面里认得出“脸头身”的哪几样，糊成几倍拿清楚的范围来量；head(秒) 是人头框折算以后比脸大几倍；
+    above 是他的头比镜头高几毫米，走近了头顶就会出画面，不写就一直都在画面里；upright 是相机竖着拿，人横在画面里，头顶朝左；
+    front(秒) 是对焦的那一块前面挡着多远的东西，None 是没有；others 是画面里别的人，每个是 秒 -> (米, 横的位置, 认得出哪几样)，不在时是 None。"""
+
+    def __init__(self, values, metres, *, sees=lambda t, blur: ALL, head=lambda t: 1.0, above=None, upright=False, front=lambda t: None, others=(), **more):
+        self.sees, self.head, self.above, self.upright, self.front, self.others, self.faces, self.looks, self.network_at = sees, head, above, upright, front, others, [], 0, -1.0
+        super().__init__(values, metres, **more)
+        self.c.write(VAR["tilt"], struct.pack("<3h", *(UPRIGHT if upright else (0, 0, 0))))
+        for at, value in {0x0677230A: self._engine_says, 0x067722CE: 0, 0x067B3F20: 0, 0x067077FC: 0}.items():   # 人脸引擎的结果；后面三处都和跟踪无关：登记过的脸，平滑以后还送给谁，要不要停一停
+            self._answer(at, value)
+        for at, v in ((0x090C5D44, 1), (0x08C43316, 1), (0x08AA7A9C, 1)):       # 开着的：人脸识别，人脸引擎，神经网络
+            self.c.w8(at, v)
+        self.c.w16(0x08B44272, 1444)            # 快门，和每秒帧数一起定它数几帧才算丢
+        self.c.w32(0x090C68E8, self.fps)
+
+    def aim(self, t):
+        near = self.front(t)
+        return self.want(t) if near is None else focus(near, self.optics)
+
+    def _see(self, t):
+        if t - self.seen_at >= 1 / 30 - 1e-6:
+            then, self.seen_at = max(0.0, t - self.late), t
+            blur = abs(self.path[max(0, round(then * self.fps) - 1)][2]) / self.sharp_at if self.path else 0
+            about = lambda jitter: self.random.gauss(1, jitter)
+            people = [(self.metres(then), 90 if self.upright else 160, self.sees(then, blur), self.wrong(then) * about(self.jitter), self.wrong(then) * self.head(then) * about(self.jitter), about(0.03), self.above)]
+            people += [(*who, 1, 1, 1, None) for other in self.others if (who := other(then))]
+            faces, heads, bodies = [], [], []
+            for metres, x, seen, face, head, body, above in people:             # 脸宽 160 毫米，身体宽 450、高 1700；画面是 320×180
+                cell = self.optics / (metres * 1000) / 36 * 320 * (1 + self.breath * (self.middle - INFINITY) / 1700)
+                y = 60 if above is None else (160 if self.upright else 90) - above * cell
+                if "脸" in seen and y > 160 * cell * 0.3:                       # 切掉两成以上就算认不出：相机上切掉两成时，时有时无
+                    faces.append((round(x), round(y), round(160 * cell * face)))
+                if "头" in seen:
+                    side = 160 / 0.75 * cell * head
+                    heads.append((x - side / 2, y - side * 0.6, x + side / 2, y + side * 0.6))
+                if "身" in seen:
+                    bodies.append((x - 225 * cell * body, y - 128 * cell, x + 225 * cell * body, y + 1572 * cell))
+            if self.upright:                                                    # 横、纵对调
+                faces, heads, bodies = [(y, x, size) for x, y, size in faces], *([(y, x, y2, x2) for x, y, x2, y2 in boxes] for boxes in (heads, bodies))
+            self.looks += 1
+            self._engine(faces)
+            if t - self.network_at >= NETWORK_EACH - 1e-6:
+                self.network_at = t
+                self._network(bodies, heads)
+        self.uc.reg_write(UC_ARM_REG_R0, STACK + 0x100)
+        self.call(TRACK)
+
+    def _engine(self, faces):
+        """人脸引擎认出的，先过原厂的平滑。"""
+        given, listed = STACK + 0x700, STACK + 0x800
+        self.uc.mem_write(given, struct.pack("<2I4HI", self.looks, int(self.ms), 320, 180, 0, 0, listed))
+        self.uc.mem_write(listed, struct.pack("<2H", len(faces), 0) + b"".join(struct.pack("<5H2xI2H", x, y, x, y, size, 0, 100, 0) for x, y, size in faces))
+        self.uc.reg_write(UC_ARM_REG_R0, given)
+        self.uc.reg_write(UC_ARM_REG_R1, 0)
+        self.call(SMOOTH)
+        self.faces = [struct.unpack("<3H", self.c.read(SMOOTHED + 20 * i, 6)) for i in range(self.c.r8(SMOOTHED + 300))]
+
+    def _engine_says(self, to, size):
+        """跟踪来要人脸引擎的结果。"""
+        out = bytearray(0x890)
+        struct.pack_into("<3I", out, 0, self.looks, int(self.ms), len(self.faces))
+        for i, (x, y, side) in enumerate(self.faces):
+            struct.pack_into("<H6x5H", out, 68 * i + 0x10, 100, x, y, x, y, side)
+        struct.pack_into("<4H", out, 0x3E, *[0xFFFF] * 4)                       # 两只眼睛在哪里：没有
+        self.uc.mem_write(to, bytes(out))
+        self.uc.mem_write(size, struct.pack("<2H", 320, 180))
+        return 0
+
+    def _network(self, bodies, heads):
+        """神经网络的结果：每样最多十个，各有四条边和把握，满分 100。"""
+        out = bytearray(0x338)
+        struct.pack_into("<2I2H", out, 0, self.looks, int(self.ms), 320, 180)
+        for first, kind, boxes in ((0, 1, bodies), (10, 2, heads)):
+            for i, box in enumerate(boxes):
+                struct.pack_into("<Bx4H3B", out, 12 + 14 * (first + i), kind, *(min(max(round(v), 0), most) for v, most in zip(box, (320, 180) * 2)), 90, 0, kind == 1)
+        self.c.write(NETWORK, out)
+        self.c.w8(NETWORK_NEW, 1)
+
+
 # ---- 不用台架 ----
 FOCAL, LOCKED = 0x066569C2, 0x065FE2C0
 ANSWERS = {0x0665D1FC: lambda a: {1: INFINITY, 10: NEAREST}[a[0]], 0x0661329A: 27, LENS_STEP: 500, 0x065FAA14: 1, FOCAL: 500, LOCKED: 4, 0x06605E9A: 1}
@@ -298,11 +401,13 @@ ANSWERS = {0x0665D1FC: lambda a: {1: INFINITY, 10: NEAREST}[a[0]], 0x0661329A: 2
 class Desk:
     """单独看三个钩子怎么判断：每一帧的读数都由测试直接给，原厂的对焦过程不运行。
 
-    box 是框的大小，sharp、fine 是两种滤镜的清晰度，lens 是镜头在哪里，state 是对焦状态，face 是认没认出脸，zone 是第几个区域；
+    box 是框的大小，sharp、fine 是两种滤镜的清晰度，lens 是镜头在哪里，state 是对焦状态，face 是有没有人脸框，zone 是第几个区域；
+    seen 是这一帧真的认出了哪几样：“脸头身”，脸和头都没有就是旧框；head 是人头框的宽，折算成脸有多大；high 是它的高，画面的格子，不写就是宽的 1.2 倍；
+    tilt 是相机怎么拿着，见 UPRIGHT；person 是主角第几个，不写就是有框才有主角；
     near 是估距说还要往近处走几格，None 是没有答案；goal 是它说镜头该在哪里，不写就照 near 算。
     moves 为真时，我们加进微动的那一段会真的让镜头走。"""
     EACH = 41
-    GRADUAL = "box", "sharp", "fine", "near", "lens"
+    GRADUAL = "box", "sharp", "fine", "near", "lens", "head", "high"
 
     def __init__(self, **first):
         self.c = c = camera({"focus.face": 1, "focus.log": 1})
@@ -310,7 +415,7 @@ class Desk:
         self.noted = True               # 这一帧记过了
         c.w8(VAR["recording"], 1)
         c.w16(VAR["af_area"], 0x2004)
-        self.now = {**dict(box=100, sharp=8000, fine=8000, near=0, goal=None, lens=2050, state=2, face=1, zone=0), **first}
+        self.now = {**dict(box=100, sharp=8000, fine=8000, near=0, goal=None, lens=2050, state=2, face=1, seen="脸", head=100, high=None, tilt=(0, 0, 0), person=None, zone=0), **first}
         self.moves = False
 
     def note(self):
@@ -330,6 +435,13 @@ class Desk:
         for name in ("state", "zone"):
             c.w8(VAR["af_" + name], r[name])
         c.w8(VAR["face_seen"], r["face"])
+        c.w8(VAR["person"], r["person"] if r["person"] is not None else 0 if r["face"] else 255)
+        c.write(VAR["people"] + 4, bytes(0 if part in r["seen"] else 15 for part in ALL))          # 他的脸、头、身体各是第几个
+        wide = min(round(r["head"] / 0.75), 0xFFFF)
+        high = min(round(wide * 1.2 if r["high"] is None else r["high"]), 0xFFFF)
+        c.write(VAR["tilt"], struct.pack("<3h", *r["tilt"]))
+        c.write(VAR["head_boxes"], struct.pack("<4H", *((0, high, 0, wide) if held_upright(*r["tilt"]) else (0, wide, 0, high))))
+        c.w16(VAR["heads"] + 4, min(wide, high) * 75 // 100)
         goal = r["goal"] if r["goal"] is not None else round(r["lens"] + (r["near"] or 0) * DEPTH_STEP)
         c.write(VAR["af_zones"] + 584 * min(r["zone"], 73) + 0x214, struct.pack("<H10xi", *((0, 0) if r["near"] is None else (round((8 - r["near"]) * 1024), goal))))
         assert c.call_site(ON_FRAME) == 1, "原厂问的是亮度"
@@ -438,10 +550,94 @@ SCENES = {      # 人的距离；别的；从第几秒看到第几秒
 }
 
 
+# ---- 脸认不出的时候 ----
+def now_and_then(left):
+    """每秒有 0.3 秒，只认得出 left。"""
+    return lambda t, blur: left if t % 1 < 0.3 else ALL
+
+
+def flickering(part, left=""):
+    """零零碎碎地漏，每次识别有 part 的机会只认得出 left。原厂还没有认稳时，闪断一下就会放掉他，再认出来又从头算起。"""
+    return lambda t, blur: left if random.Random(f"1 {round(t * 30)}").random() < part else ALL
+
+
+def until_blurred(times):
+    """糊到清楚范围的这么多倍，就什么都认不出。"""
+    return lambda t, blur: ALL if blur <= times else ""
+
+
+def between(start, end, left):
+    """这一段时间里只认得出 left。"""
+    return lambda t, blur: left if start <= t < end else ALL
+
+
+def covered(metres, by, part, stay, left="身", **more):
+    """第 3 秒起前面有东西挡过来，离相机 by 米：先挡一半，脸还认得出，细节少了一半，对焦看到的已经是它；再全挡住 stay 秒，只认得出 left；再让开。"""
+    whole, half = 3 + part, lambda t: 3 <= t < 3 + part or 3 + part + stay <= t < 3 + 2 * part + stay
+    return lambda t: metres, dict(sees=between(whole, whole + stay, left), detail=lambda t: 0.5 if half(t) else 1.0,
+                                  front=lambda t: by if 3 <= t < 3 + 2 * part + stay else None, **more), 2, 9
+
+
+def turned(metres, start, end):
+    """背过身去，只认得出身体，细节也少了三成。"""
+    return metres, dict(sees=between(start, end, "身"), detail=lambda t: 0.7 if start <= t < end else 1.0)
+
+
+def dimmed(metres, start, stay, left):
+    """灯暗下来，暗到只认得出 left，估距也乱说。"""
+    dark, now = there_and_back(start, 0.3, stay), [0]
+
+    def sees(t, blur):
+        now[0] = dark(t)
+        return left if dark(t) >= 0.9 else ALL
+    return lambda t: metres, dict(sees=sees, detail=lambda t: 1 - 0.8 * dark(t), depth=lambda r, off: r.uniform(-7, 7) if now[0] > 0.5 else estimate(r, off))
+
+
+def passing(metres, start, stay):
+    """另一个人横着走过，侧着脸，只认得出头和身体；start 起挡在正中 stay 秒。返回某一刻他在哪里。"""
+    return lambda t: (metres, 160 + 213 * (t - start - stay / 2), "头身") if abs(t - start - stay / 2) < 0.7 else None
+
+
+def replaced(metres, left, came, face, detail, second=None, wall=None):
+    """left 秒他走了，came 秒来了另一个人，脸是他的 face 倍大，细节是他的 detail 倍，站在 second 米，不写就和他一样远。他走了以后，对焦看到 wall 米外的
+    背景，镜头就跟过去；不写就当那里还有一样远的东西，镜头一格不动。从来的人认得出时看起。"""
+    another = lambda part: lambda t: part if t >= came else 1.0
+    return lambda t: second or metres if t >= came else metres, dict(sees=between(left, came, ""), box=another(face), detail=another(detail),
+                                                                     front=lambda t: wall if left <= t < came else None), came + 0.2, came + 4
+
+
+NEARLY = path((0, 4), (2, 4), (3.8, 1.9))           # 也是 1.2 米/秒，走到一半脸就认不出了，再走半秒才站住
+MISSED = {      # 和 SCENES 一样，只是人好好的，脸却认不出了
+    "手挡住脸 1 秒": covered(1.8, 1.6, 0, 1),
+    "手慢慢挡过来，挡住脸 1 秒": covered(1.8, 1.6, 0.25, 1),
+    "另一个人从前面走过": covered(2.5, 1.2, 0, 0.6, others=[passing(1.2, 3, 0.6)]),
+    "另一个人从前面慢慢走过": covered(2.5, 1.2, 0.3, 0.8, others=[passing(1.2, 3.3, 0.8)]),
+    "转过身去 2 秒": (*turned(lambda t: 2, 3, 5), 2, 9),
+    "灯暗到认不出，2 秒": (*dimmed(2, 3, 2, ""), 2, 9),
+    "灯暗到只剩身体，2 秒": (*dimmed(2, 3, 2, "身"), 2, 9),
+    "走出画面 2 秒，再回到原处": (lambda t: 2.5, dict(sees=between(3, 5, ""), front=lambda t: 6 if 3 <= t < 5 else None), 5.1, 9),      # 他不在时，对焦看到的是 6 米外的背景
+    "走着走着走出画面，1 秒后回来": (path((0, 4), (2, 4), (4, 1.8)), dict(sees=between(3.4, 4.4, ""), front=lambda t: 3 if 3.4 <= t < 4.4 else None), 4.5, 7.4),
+    "走近，半路认不出，1.4 秒": (NEARLY, dict(sees=between(3.3, 4.7, "")), 3.3, 6),
+    "走近，半路认不出，3 秒": (NEARLY, dict(sees=between(3.3, 6.3, "")), 3.3, 8),
+    "走近，半路转过身去，3 秒": (*turned(NEARLY, 3.3, 6.3), 3.3, 8),
+    "换了一个人，脸小两成，细节少一半": replaced(2, 3, 5.5, 0.8, 0.5),
+    "换了一个人，脸大两成，细节少一半": replaced(2, 3, 5.5, 1.2, 0.5),
+    "他走开了，露出后面的人，脸小一成半": replaced(2, 3, 5.5, 0.85, 0.6, second=3, wall=3),          # 镜头已经跟到那么远，正好对着
+    "他走开了，露出后面的人，脸大一成半": replaced(2, 3, 5.5, 1.15, 0.6, second=3, wall=3),
+    "他走开了，另一个人来站在原处，脸小一成半": replaced(2, 3, 5.5, 0.85, 0.6, wall=3.5),
+    "低着头走过来": (*turned(TOWARD, 2, 9), 2, 5.2),
+    "转身走开，1.5 米到 5 米": (*turned(AWAY, 2, 9), 2, 5.2),
+    "转身走三步，再转回来": (*turned(path((0, 2), (2, 2), (3.5, 3.5)), 2, 3.8), 2, 7),
+    "走到跟前，头顶出了画面": (path((0, 4.1), (2, 4.1), (4.1, 1.6)), dict(sees=lambda t, blur: ALL, head=lambda t: 0.8, above=330), 2, 6.5),
+    "竖着拍，头顶在画面外，转身走开": (path((0, 1.1), (2, 1.1), (4.1, 3.4)), dict(sees=between(1.5, 9, "头身"), head=lambda t: 0.8, above=320, upright=True), 2, 5.6),
+}
+
+
 def film(name, values, seed=1, **more):
-    """把一个场景录一遍。返回清楚的时间占百分之几、最长连着糊几秒、那台相机。"""
-    metres, others, start, end = SCENES[name]
-    s = Shot(values, metres, seed=seed, **{**others, **more}).run(end)
+    """把一个场景录一遍。返回清楚的时间占百分之几、最长连着糊几秒、那台相机。写明认得出什么的，人脸框由真实的跟踪代码来算。"""
+    metres, others, start, end = SCENES.get(name) or MISSED[name]
+    kw = {**others, **more}
+    s = (Tracked if "sees" in kw else Shot)(values, metres, seed=seed, **kw).run(end)
     return s.in_focus(start, end), s.longest_blur(start, end), s
 
 
@@ -461,23 +657,35 @@ KINDS = {       # 表里的几列
 }
 
 
+SEEN = {        # 第二张表的几列，都是 24p
+    "一直认得出": dict(sees=lambda t, blur: ALL),
+    "每秒 0.3 秒什么都认不出": dict(sees=now_and_then("")),
+    "每秒 0.3 秒只剩身体": dict(sees=now_and_then("身")),
+    "每秒 0.3 秒只剩头，大三成": dict(sees=now_and_then("头身"), head=lambda t: 1.3),
+    "零零碎碎，四成认不出": dict(sees=flickering(0.4)),
+    "糊到 2.4 倍就认不出": dict(sees=until_blurred(2.4)),
+}
+
+
 def one(job):
     name, kind, on, seed = job
-    return film(name, {"focus.face": on} if on else {}, seed, **KINDS[kind])[:2]
+    return film(name, {"focus.face": on} if on else {}, seed, **{**KINDS, **SEEN}[kind])[:2]
 
 
-def table(seeds=range(1, 7)):
+def table(kinds, seeds=range(1, 7)):
     from multiprocessing import Pool
-    jobs = [(name, kind, on, seed) for name in SCENES for kind in KINDS for on in (0, 1) for seed in seeds]
+    first, *_ = kinds
+    jobs = [(name, kind, on, seed) for name in SCENES for kind in kinds for on in (0, 1) for seed in seeds]
     with Pool(6) as pool:
         got = dict(zip(jobs, pool.map(one, jobs, chunksize=4)))
     share = lambda names, kind, on: sum(got[n, kind, on, s][0] for n in names for s in seeds) / len(names) / len(seeds)
-    blur = lambda name, on: max(got[name, "24p", on, s][1] for s in seeds)
-    print(f"| 清楚的时间占百分之几，原厂 → 打开以后 | {' | '.join(KINDS)} | 24p 最长糊几秒 |\n|---|{'---|' * (len(KINDS) + 1)}")
+    blur = lambda name, on: max(got[name, first, on, s][1] for s in seeds)
+    print(f"| 清楚的时间占百分之几，原厂 → 打开以后 | {' | '.join(kinds)} | {first}，最长糊几秒 |\n|---|{'---|' * (len(kinds) + 1)}")
     for title, names in (*((n, [n]) for n in SCENES), ("平均", list(SCENES))):
-        cells = [f"{share(names, k, 0):.0f} → {share(names, k, 1):.0f}" for k in KINDS]
+        cells = [f"{share(names, k, 0):.0f} → {share(names, k, 1):.0f}" for k in kinds]
         print(f"| {title} | {' | '.join(cells)} | " + (f"{blur(title, 0):.1f} → {blur(title, 1):.1f} |" if title in SCENES else " |"))
 
 
 if __name__ == "__main__":
-    table()
+    table(KINDS)
+    table(SEEN)

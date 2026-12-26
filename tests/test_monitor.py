@@ -156,7 +156,7 @@ class Install(unittest.TestCase):
             self.assertEqual((path.read_text(encoding="utf-8"), sum("copy" in c for c in asked)), ("新的\n", 1), "有新的就不看旧的")
             other = r"别的电脑上装的.+S5_TEAM=团队号 \./s5 monitor --log"
             for given, why, check in (({}, "系统说：ERROR: s5-enhanced.monitor.<团队号> 没有这个文件", other), ({"certificates": ()}, "这台电脑上没有开发证书", other), ({"wanted": self.OTHER}, "系统说：", "核对一下 S5_TEAM")):
-                with self.subTest(**given), self.assertRaisesRegex(monitor.PhoneError, rf"没有取到（{why}.*），取到的是旧 App 的记录，在 build/monitor/link-old\.log。\n.+\./s5 monitor --phone.+删掉.+\n.+{check}"):
+                with self.subTest(**given), self.assertRaisesRegex(monitor.PhoneError, rf"没有取到（{why}.*），取到的是旧 App 的记录，在 build/monitor/link-old\.log。\n.+先把旧的从手机上删掉.+\./s5 monitor --phone.+\n.+{check}"):
                     self.pretend(monitor.record, old="旧的\n", **given)
             self.assertEqual([(path.parent / name).read_text(encoding="utf-8") for name in ("link.log", "link-old.log")], ["新的\n", "旧的\n"])
 

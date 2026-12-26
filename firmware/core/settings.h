@@ -20,7 +20,7 @@ typedef struct {
     uint8_t apply_later;        /* 正在录像，改动等录完再生效 */
     Settings settings;
     uint8_t spare;              /* 写不进时，现在这份设置存到另一张卡了没有 */
-    uint8_t torn[2];            /* 这张卡上只有备份是完整的，S5X.TXT 没有写完 */
+    uint8_t torn[2];            /* 上次看到的：这张卡上只有备份是完整的，S5X.TXT 没有写完 */
     Settings there;             /* 上一次从卡上读到的，或者写进程序所在的卡的 */
     uint8_t unknown;            /* 载入时有几行没认出来，还没有告诉用户 */
     uint8_t all;                /* 用户自己要存的：有程序的卡都写 */

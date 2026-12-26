@@ -3,7 +3,7 @@
 每一帧照原厂的次序跑三步：认人（0x067031C8：人脸引擎、认人头和身体的网络各给一批框，由它配成人、选主角、写人脸框），对焦（0x0661247A），
 然后是接着的那次调用，对焦记录就接在那里。引擎和网络这一次认没认出、框有多大，由这里扮演。
 
-python -m tests.focuslog 对焦.csv 把相机上记下的读数喂给现在的固件，重算一遍每帧的判断：没有改过对焦的条件时，应当和记下的一模一样；
+.venv/bin/python -m tests.focuslog 对焦.csv 把相机上记下的读数喂给现在的固件，重算一遍每帧的判断：没有改过对焦的条件时，应当和记下的一模一样；
 改过以后，看它在真的素材上会怎么判断。"""
 import math
 import random
@@ -14,7 +14,7 @@ from pathlib import Path
 from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_SP
 
 from tests.camera import SCRATCH, STACK, VAR, info
-from tests.focus import EACH_FRAME, FOCAL, INFINITY, LENS_STEP, LOCKED, ON_FRAME, ON_LOCK, ON_LOG, ON_WOBBLE, Desk, Shot
+from tests.focus import EACH_FRAME, FOCAL, INFINITY, LENS_STEP, LOCKED, NETWORK_EACH, ON_FRAME, ON_LOCK, ON_LOG, ON_WOBBLE, Desk, Shot
 from tests.helpers import camera
 from tools import focuslog, layout
 from tools.camera import diag_fields
@@ -34,7 +34,7 @@ class Take(Shot):
     shoulders 是身体多宽，毫米；widest 是镜头最大的光圈，不写就是开到最大。每一格画面真的是在哪里拍的，记在 shots 里：(秒, 镜头的位置)。"""
     def __init__(self, values, metres, *, rolling=lambda t: True, face=lambda t, off: True, head=lambda t, off: True, body=lambda t, off: True, head_size=1.0, shoulders=450, widest=None, prepare=lambda c: None, **more):
         self.rolling, self.sees, self.widest = rolling, (face, head, body), widest
-        self.head_size, self.shoulders, self.at, self.faces, self.batch, self.shots = head_size, shoulders, 0.0, [], 0, []
+        self.head_size, self.shoulders, self.at, self.faces, self.batch, self.shots, self.network_at = head_size, shoulders, 0.0, [], 0, [], -1.0
 
         def lens(c):
             if widest:
@@ -96,7 +96,7 @@ class Take(Shot):
         return 0
 
     def _people(self, t):
-        """引擎和网络每秒最多各 30 次，都晚 late 秒。"""
+        """引擎每秒最多 30 次，网络最多 12 次，都晚 late 秒。"""
         if t - self.seen_at >= 1 / 30 - 1e-6:
             then, self.seen_at, self.batch = max(0.0, t - self.late), t, self.batch + 1
             one, off, bump = self.optics / (self.metres(then) * 1000) / 36 * 320, self._off(then), lambda much: 1 + self.random.gauss(0, much)
@@ -107,7 +107,9 @@ class Take(Shot):
             head = (160 - wide / 2, 60 - wide * 0.6, 160 + wide / 2, 60 + wide * 0.6) if sees_head else None
             wide, top = self.shoulders * one * bump(0.02), 60 - face * 0.8
             body = (160 - wide / 2, top, 160 + wide / 2, top + 1700 * one) if sees_body else None
-            self._network(head, body)
+            if t - self.network_at >= NETWORK_EACH - 1e-6:
+                self.network_at = t
+                self._network(head, body)
         self.uc.reg_write(UC_ARM_REG_R0, STACK + 0x100)
         super().call(PEOPLE)
 
@@ -168,6 +170,7 @@ def replay(clip) -> "focuslog.Clip":
     names, sizes, fields = info()["symbols"], info()["sizes"], {name: layout.DIAG_AT + offset for name, offset, *_ in diag_fields()}
     c.w32(fields["focus_frames"], F[0].n)                   # 编号、第几段都接着原来的
     c.w32(fields["focus_clips"], clip.number - 1)
+    c.write(fields["focus_lens"], struct.pack("<5I", *clip.raw["lens"]))     # 开录时可能正半按着快门，还轮不到我们去读镜头
     c.w8(VAR["recording"], 1)
     now = {}
     c.answers = {0x0665D1FC: lambda a: {1: now["f"].far, 10: now["f"].nearest}[a[0]], 0x0661329A: lambda a: now["f"].depth, LENS_STEP: lambda a: focuslog.NO_STEP if now["f"].step is None else now["f"].step,
@@ -188,7 +191,10 @@ def replay(clip) -> "focuslog.Clip":
             when, boot = struct.unpack_from("<2I", state, 4 * FOLLOW[0])
             struct.pack_into("<2I", state, 4 * FOLLOW[0], (c.now - (clip.start - when)) & 0xFFFFFFFF, c.r32(layout.KEEP_AT) if boot == clip.boot else 99)
             c.write(names["g_follow"], bytes(state[:sizes["g_follow"]]))
-    return focuslog.read(c.read).clips[-1]
+    again = focuslog.read(c.read).clips[-1]
+    if resumable(clip):
+        again.frames[0].on = F[0].on                        # 第一帧还没有接上：当时已经在跟的，不能当成第二帧才起步
+    return again
 
 
 def resumable(clip) -> bool: return bool(clip.state) and not clip.lost and clip.whole and len(clip.state) == info()["sizes"]["g_follow"]
@@ -208,12 +214,12 @@ def read_back(c, f):
     c.w8(VAR["face_seen"], f.seen), c.w8(VAR["subject_face"], 0 if f.face else 255), c.w32(VAR["subject_kind"], f.kind), c.w32(VAR["network_count"], c.r32(VAR["network_count"]) + f.network)
     person = 255 if f.person is None else f.person
     c.write(VAR["subject"] + 0x38, struct.pack("<4H", f.body_x or 0, f.body_y or 0, f.body_w or 0, f.body_h or 0))
-    c.w8(VAR["subject"] + 0x55, person), c.w32(VAR["subject"] + 0x58, f.subject)
+    c.w8(VAR["person"], person), c.w32(VAR["subject"] + 0x58, f.subject)
     if person < 5:
-        c.w8(VAR["people"] + 488 * person + 5, 0 if f.head_w else 255)
+        c.write(VAR["people"] + 488 * person + 4, bytes(0 if there else 255 for there in (f.face, f.head_w, f.body_w and f.subject == 1)))       # 主角丢了，身体框还留着旧的
     wide, high, x, y = (v or 0 for v in (f.head_w, f.head_h, f.head_x, f.head_y))
     left, top = max(0, x - wide // 2), max(0, y - high // 2)
-    c.write(VAR["heads"], struct.pack("<4H", left, left + wide, top, top + high))
+    c.write(VAR["head_boxes"], struct.pack("<4H", left, left + wide, top, top + high)), c.w16(VAR["heads"] + 4, min(wide, high) * 75 // 100)
 
 
 def differences(clip, again) -> list:
@@ -223,7 +229,10 @@ def differences(clip, again) -> list:
 
 
 def main(path) -> None:
-    for clip in focuslog.load(Path(path)).clips:
+    log, now = focuslog.load(Path(path)), info()["build"]
+    if log.build != now and any(map(resumable, log.clips)):
+        print(f"这份是 {log.build} 记下的，现在的固件是 {now}：中间动过追焦记着的状态（focus.c 的 Follow）的话，开头就接错了，重算的别信")
+    for clip in log.clips:
         if len(clip.frames) < 2:
             continue
         again, wrong = replay(clip), []
@@ -243,5 +252,5 @@ def main(path) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        sys.exit("用法：python -m tests.focuslog 对焦.csv")
+        sys.exit("用法：.venv/bin/python -m tests.focuslog 对焦.csv")
     main(sys.argv[1])

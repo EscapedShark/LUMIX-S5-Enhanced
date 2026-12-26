@@ -318,6 +318,8 @@ def cmd_cam(args) -> int:
               "  .mem  不接相机，把以前存下的内存重新解一遍", file=sys.stderr)
         return 2
     if path and path.suffix == ".mem":
+        if not path.is_file():
+            raise camera.CameraError(f"没有找到 {path}")
         return _save_focus(camera.Memory.load(path), path.with_suffix(".csv"))
     if path and (taken := [p.name for p in (path, focuslog.beside(path), path.with_suffix(".mem")) if p.exists()]):
         raise camera.CameraError(f"已经有 {'、'.join(taken)}，换一个名字：以前存下的不覆盖")
@@ -353,9 +355,12 @@ def _save_focus(memory, path: Path, fresh=False) -> int:
     print(camera.report(memory.read))
     saved = path.with_suffix(".mem")
     if not camera.readable(memory.read):
-        print(f"\n对焦记录解不开。内存已经存在 {saved.name}：换到编出那一版程序的源码，再运行 ./s5 cam {_plain(str(saved))}", file=sys.stderr)
+        print("\n对焦记录解不开，原因见上面。相机上还是 1.0.0 的话，那一版没有对焦记录：把卡上的程序更新到这一版，取一次电池，在菜单里打开“录像 → 对焦记录（测试用）”，再录，存的时候换一个名字。"
+              f"别的版本记下的，内存已经存在 {saved.name}：换到编出那一版程序的源码，再运行 ./s5 cam {_plain(str(saved))}", file=sys.stderr)
         return 1
     log, other = focuslog.read(memory.read), camera.other_version(memory.read)
+    for c in log.clips if other else ():
+        c.state = b""               # 追焦的状态是照现在的源码取的，那一版里不一定是这个样子：长度一样也会错位，重算出来像是判断变了
     if not any(c.frames for c in log.clips):
         if fresh and not other:
             saved.unlink()          # 里面没有要留的，下次好用同一个名字
@@ -379,6 +384,8 @@ def cmd_focus(args) -> int:
     table, folder = map(Path, args)
     if not folder.is_dir():
         raise focusfilm.FilmError(f"没有 {folder} 这个文件夹")
+    if missing := [p.name for p in (table, focuslog.beside(table)) if not p.is_file()]:
+        raise focusfilm.FilmError(f"没有找到 {'、'.join(missing)}。要写的是 ./s5 cam 存下的逐帧那一份，名字后面不带“-每段”“-脸”；“-每段”那一份要放在它旁边")
     text = "\n".join(focusfilm.run(table, folder, focuslog.load(table), lambda line: print(line, flush=True)))
     result = table.with_name(f"{table.stem}-结果.txt")
     result.write_text(text.strip() + "\n", encoding="utf-8")

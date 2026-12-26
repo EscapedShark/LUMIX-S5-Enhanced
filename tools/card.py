@@ -353,10 +353,11 @@ def _replace(volume: Path, name: str, data: bytes, backup: tuple, then: str) -> 
 
 def write(volume: Path, backup_first: bool = True) -> list[str]:
     program = (ROOT / "build/card" / layout.PROGRAM_FILE).read_bytes()
+    save = "把它插进原来那张卡的卡槽，取电池以前先在“本机”页按一次“保存设置”"      # 相机里还是 1.0.0 时，只写载入程序的那个卡槽：插在另一个里，按了也没有存到这张上
     if not any(os.path.isfile(volume / name) for name in (layout.SETTINGS_FILE, layout.SETTINGS_BACKUP, layout.OLD_SETTINGS_FILE)):
-        more = "这张卡上没有设置文件：相机里调过设置的话，取电池以前先在“本机”页按一次“保存设置”，不然可能全部回到默认。"
+        more = f"这张卡上没有设置文件：相机里调过设置的话，{save}，不然可能全部回到默认。"
     elif not os.path.isfile(volume / layout.PROGRAM_FILE):      # 格式化过又存过设置的，或者以前用过的卡
-        more = "这张卡上原来没有程序，设置文件可能是以前的：要留着相机里现在的设置，取电池以前先在“本机”页按一次“保存设置”。"
+        more = f"这张卡上原来没有程序，设置文件可能是以前的：要留着相机里现在的设置，{save}。"
     else:
         more = ""
     return _replace(volume, layout.PROGRAM_FILE, program, KEPT if backup_first else (), "装回相机后，要取一次电池，新程序才会载入。" + more)

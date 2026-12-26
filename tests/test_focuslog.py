@@ -7,6 +7,7 @@ import re
 import struct
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -15,8 +16,8 @@ from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn.arm_const import UC_ARM_REG_R0
 
 from tests.camera import RIGHT, VAR, info
-from tests.focus import ANSWERS, AWAY, FOCAL, NEAREST, ON_FRAME, ON_LOCK, ON_LOG, ON_WOBBLE, STEP, TOWARD, Desk, estimate, lowered, path, swaying, talking, there_and_back
-from tests.focuslog import Take, differences, main, replay, resumable
+from tests.focus import ANSWERS, AWAY, FOCAL, NEAREST, ON_FRAME, ON_LOCK, ON_LOG, ON_WOBBLE, STEP, TOWARD, UPRIGHT, Desk, estimate, held_upright, lowered, path, swaying, talking, there_and_back
+from tests.focuslog import Take, differences, main, read_back, replay, resumable
 from tests.helpers import INDEX, SETTINGS_AT, camera, turn
 from tools import camera as usb
 from tools import build, cli, focuslog, layout
@@ -30,6 +31,11 @@ WALK = path((0, 4), (4, 4), (6, 2), (9, 2), (11.5, 4.5), (20, 4.5))
 
 
 def lapsing(t, off): return not 0.3 < t % 1.5 < 0.7
+
+
+def tilted(upright):
+    """相机竖着拿，还是横着拿。"""
+    return lambda c: c.write(VAR["tilt"], struct.pack("<3h", *(UPRIGHT if upright else (0, 0, 0))))
 
 
 def in_menu(c, key, value):
@@ -84,9 +90,11 @@ class Watched(Take):
         person, (x, y, wide, high) = c.r8(0x090C79F5), struct.unpack("<4H", c.read(0x090C79D8, 8))
         head = c.r8(0x08C43F7C + 488 * person + 5) if person < 5 else 255
         left, right, top, bottom = struct.unpack("<4H", c.read(0x08C43F0C + 10 * head, 8)) if head < 10 else (0, 0, 0, 0)
+        across, down = (bottom - top, right - left) if held_upright(*struct.unpack("<3h", c.read(0x08B18D88, 6))) else (right - left, bottom - top)     # 相机竖着拿，头是横在画面里的
         face = struct.unpack("<3H", c.read(0x090C7394, 6))
         now.update(box=face[2], seen=int(c.r8(0x090C7484) > 0), face=int(c.r8(0x090C74BF) != 255), kind=c.r32(0x090C74B8), subject=c.r32(0x090C79F8), person=person if person < 5 else None,
-                   body_w=wide or None, body_h=high if wide else None, head_w=right - left or None, head_h=bottom - top if right > left else None, zooming=c.r8(0x08B30E06), batch=c.r32(0x090C7988),
+                   body_w=wide or None, body_h=high if wide else None, head_w=across or None, head_h=down if across else None, zooming=c.r8(0x08B30E06), batch=c.r32(0x090C7988),
+                   parts=[v < 15 for v in c.read(0x08C43F7C + 488 * person + 4, 3)] if person < 5 else None,          # 脸、头、身体这一帧各认出来没有
                    places=(face[:2] if now["ran"] is not None and c.r8(0x090C7484) else None, (x, y) if wide else None, ((left + right) // 2, (top + bottom) // 2) if right > left else None), ms=int(self.ms))
         if c.r8(VAR["recording"]):
             self.copied.append(now)
@@ -137,14 +145,14 @@ class Exact(unittest.TestCase):
             before = now["ms"]
 
     def test_every_column_is_what_the_stock_had(self):
-        """人走近、走远；脸一会儿认不出、只剩身体、全都没有；中间半按着快门两秒。"""
+        """人走近、走远；脸一会儿认不出、只剩身体、全都没有；中间半按着快门两秒。相机横着拿、竖着拿都看。"""
         there = lambda t: (t < 6 or t > 13, t < 9 or t > 13, t < 11 or t > 13)          # 脸、头、身体
         kinds, subjects, states, zones = set(), set(), set(), set()
         for fps in (24, 48, 60):
             for values in (LOG, BOTH):
                 with self.subTest(fps=fps, values=values):
                     s = Watched(values, WALK, fps=fps, rolling=lambda t: t > 1, face=lambda t, off: there(t)[0] and lapsing(t, off), head=lambda t, off: there(t)[1],
-                                body=lambda t, off: there(t)[2], head_size=1.15, seed=fps).held(15, 17).run(19)
+                                body=lambda t, off: there(t)[2], head_size=1.15, seed=fps, prepare=tilted(values == BOTH)).held(15, 17).run(19)
                     (clip,) = s.log().clips
                     self.compare(s, clip.frames)
                     self.assertEqual({f.step for f in clip.frames}, {None})
@@ -154,7 +162,7 @@ class Exact(unittest.TestCase):
                     subjects |= {f.subject for f in clip.frames}
                     states |= {f.state for f in clip.frames}
                     zones |= {f.zone for f in clip.frames}
-                    self.assertEqual({f.network for f in clip.frames[1:]}, {1} if fps == 24 else {0, 1}, "网络每秒 30 次，60p 时隔一帧才有新的")
+                    self.assertEqual({f.network for f in clip.frames[1:]}, {0, 1}, "网络隔几帧才有新的结果")
         self.assertEqual((kinds, subjects), ({0, 1, 3}, {0, 1, 2}))
         self.assertLessEqual({2, 4}, states)
         self.assertGreater(len(zones), 1, "没有换过区，就看不出记的是不是选中的那一区")
@@ -261,6 +269,14 @@ class Exact(unittest.TestCase):
         self.assertEqual([f.on for f in clip.frames][-7:], [1, 0, 0, 0, 1, 1, 1])
         self.assertEqual((len(focuslog.starts(clip)), d.count("starts")), (1, 1))
 
+    def test_he_has_left(self):
+        """跟着他，他走出了画面：原厂还留着他的一秒半里算在跟，放掉以后就不算了。"""
+        there = lambda t, off: t < 3.6
+        F = Take(BOTH, lambda t: TOWARD(t) if t < 3.6 else 7, seed=2, face=there, head=there, body=there).run(6).log().clips[0].frames
+        let = next(k for k, f in enumerate(F) if f.ms > 3700 and f.person is None)
+        self.assertEqual({(f.known, f.on) for f in F[let - 24:let]}, {(1, 1)}, "放掉以前没有在跟，说明不了什么")
+        self.assertEqual({(f.known, f.on) for f in F[let:]}, {(0, 0)})
+
     def test_the_same_frame_is_looked_at_once(self):
         """同一帧里原厂可能问两次，其间中断又写了新的清晰度、镜头又报了一次：两次都照头一次的算，追焦用的和记下的是同一份。"""
         for values in (LOG, BOTH):
@@ -288,10 +304,10 @@ class Exact(unittest.TestCase):
             area, zone, state, sharp, lens, face, seen, kind, subject, person, hard, zooming = (wild(16), wild(8), wild(3), [wild(16) for _ in range(4)], wild(32) - (1 << 31) if k % 2 else wild(16),
                                                                                              [wild(16) for _ in range(3)], wild(8), r.choice((0, 1, 3)), wild(2), wild(8), wild(8), wild(1))
             head, body, corner, half, wobble = wild(8), [wild(16) for _ in range(4)], [wild(16) for _ in range(4)], r.randint(-3000, 3000), wild(16)
-            off, goal, stage, usable, fresh, sent, order, pace = wild(16), wild(32) - (1 << 31), *(wild(8) for _ in range(5)), r.randint(-3000, 3000)
+            off, goal, stage, usable, fresh, sent, order, pace, tilt = wild(16), wild(32) - (1 << 31), *(wild(8) for _ in range(5)), r.randint(-3000, 3000), (0, r.choice((0, -699, 700, -32768)), wild(2))
             c.tick(41)
             c.answers[0x065FAA14] = k % 4
-            c.w8(0x08A94941, stage), c.w8(0x090C6311, usable), c.w8(0x090C7A92, fresh)
+            c.w8(0x08A94941, stage), c.w8(0x090C6311, usable), c.w8(0x090C7A92, fresh), c.write(0x08B18D88, struct.pack("<3h", *tilt))
             c.w16(0x08B30D24, area), c.w8(0x08B25D2A, zone), c.w8(0x08A94940, state)
             c.write(0x08B25850 + 12 * min(zone, 73), struct.pack("<2I", *sharp[2:]))
             c.write(0x08B25850, struct.pack("<2I", *sharp[:2]))
@@ -316,7 +332,9 @@ class Exact(unittest.TestCase):
             self.assertEqual((f.off, f.goal), (round(off / 1024 - 8, 4), near(goal, 0, 65535)) if off else (None, None), k)
             self.assertEqual((f.box, f.seen, f.face, f.kind, f.subject, f.person, f.zooming), (min(face[2], 511), seen > 0, hard != 255, kind, subject, None if person >= 7 else person, zooming), k)
             self.assertEqual((f.body_w, f.body_h), (min(body[2], 511), min(body[3], 255)) if body[2] else (None, None), k)
-            wide, high = (near(corner[1] - corner[0], 0, 511), near(corner[3] - corner[2], 0, 255)) if person < 5 and head < 10 else (0, 0)
+            across, down = corner[1] - corner[0], corner[3] - corner[2]
+            across, down = (down, across) if held_upright(*tilt) else (across, down)
+            wide, high = (near(across, 0, 511), near(down, 0, 255)) if person < 5 and head < 10 else (0, 0)
             self.assertEqual((f.head_w, f.head_h), (wide, high) if wide else (None, None), k)
             self.assertEqual(f.ours, k % 4 == 1, k)
             order = min(order, 15)
@@ -440,17 +458,17 @@ class Kept(unittest.TestCase):
             begins.append(t.lens + 1)
             t.roll(frames, each=lambda k, first=len(begins) == 1: t.c.answers.__setitem__(0x0661329A, 60 if first and k >= 300 else 27)).stop()
         log = t.log()
-        self.assertEqual((log.total, log.made, sum(len(c.frames) for c in log.clips)), (4700, 3, 4096))
-        self.assertEqual([(c.lost, len(c.frames), c.raw["frames"][0]) for c in log.clips], [(604, 896, 1500), (0, 2000, 2000), (0, 1200, 1200)])
+        self.assertEqual((log.total, log.made, sum(len(c.frames) for c in log.clips)), (4700, 3, 3840))
+        self.assertEqual([(c.lost, len(c.frames), c.raw["frames"][0]) for c in log.clips], [(860, 640, 1500), (0, 2000, 2000), (0, 1200, 1200)])
         for c, begin in zip(log.clips, begins):
             self.assertSame([f.lens for f in c.frames], range(begin + c.lost, begin + c.lost + len(c.frames)))
             self.assertSame([f.ms for f in c.frames], [41 * (c.lost + k) for k in range(len(c.frames))], "开头盖掉了，剩下的时刻也要对")
             self.assertEqual((c.stop - c.start, {f.clip for f in c.frames}), (41 * c.raw["frames"][0], {c.number}))
             self.assertEqual({f.depth for f in c.frames}, {60 if c.lost else 27}, "盖掉的那几帧里变了的，剩下的也要跟着变")
         said = "\n".join(focuslog.summary(log))
-        self.assertIn("一共 3 段，4,700 帧，最早的 604 帧已经被盖掉了", said)
-        self.assertIn("开头的 604 帧已经被后面的盖掉了", said)
-        self.assertRegex(focuslog.roll(log)[0], "^  第 1 段  61.5 秒  不知道  开头的 24.8 秒已经盖掉了")
+        self.assertIn("一共 3 段，4,700 帧，最早的 860 帧已经被盖掉了", said)
+        self.assertIn("开头的 860 帧已经被后面的盖掉了", said)
+        self.assertRegex(focuslog.roll(log)[0], "^  第 1 段  61.5 秒  不知道  开头的 35.3 秒已经盖掉了")
         self.assertNotIn("盖掉", "".join(focuslog.roll(log)[1:]))
         t.roll(3000).stop()
         self.assertEqual(["全部盖掉了" in line for line in focuslog.roll(t.log())], [True, True, False, False])
@@ -634,9 +652,9 @@ class PowerCut(unittest.TestCase):
         where = {name: layout.DIAG_AT + offset for name, offset, *_ in usb.diag_fields()}
 
         def frames():
-            """一段录像，最后 4096 帧里有开头的几帧。"""
+            """一段录像，最后 3840 帧里有开头的几帧。"""
             t = Tape(BOTH).roll(8)
-            t.c.w32(where["focus_frames"], 4096)
+            t.c.w32(where["focus_frames"], 3840)
             return t
 
         def clips():
@@ -655,7 +673,7 @@ class PowerCut(unittest.TestCase):
             return {**{("段", c.number): (c.raw, c.state) for c in log.clips[:-1]}, **{("帧", f.n): (f.lens, f.dt, f.depth if c.whole else None) for c in log.clips for f in c.frames}}
 
         def step(t): t.named(0, 100, 99).roll(3, each=lambda k: t.c.answers.__setitem__(0x0661329A, 77 + 20 * k)).stop(1)
-        for name, tape, most in (("帧", frames, 4096), ("段", clips, 16)):
+        for name, tape, most in (("帧", frames, 3840), ("段", clips, 16)):
             with self.subTest(name):
                 t = tape()
                 before = seen(t)
@@ -741,6 +759,34 @@ class Again(unittest.TestCase):
                 opened += sum(f.freed or 0 for c in clips for f in c.frames)
         self.assertGreater(opened, 3, "没有放开过锁定")
 
+    def test_when_the_face_is_missed(self):
+        """脸漏认的时候，追焦还看主角的头有多大、身体认没认出来：换成大小不同的头框、只剩身体、什么都没有，喂回去判断都一样。竖着拍时记的也是头的宽，不是框的宽。"""
+        def left(parts):
+            return dict(face=lambda t, off: not 0.4 < t % 1.5 < 0.9, **{part: lambda t, off, stays=part in parts: stays or not 0.4 < t % 1.5 < 0.9 for part in ("head", "body")})
+        for fps, size, parts, upright in ((24, 1.3, ("head", "body"), 0), (24, 0.8, ("head", "body"), 0), (24, 0.8, ("head", "body"), 1), (24, 1.0, ("body",), 0), (24, 1.0, (), 0), (60, 0.8, ("head",), 0),
+                                          (60, 1.0, ("body",), 0)):
+            with self.subTest(parts, fps=fps, head=size, upright=upright):
+                (clip,) = Take(BOTH, WALK, fps=fps, seed=fps, head_size=size, prepare=tilted(upright), **left(parts)).run(12).log().clips
+                missed = [f for f in clip.frames if f.seen and not f.face]
+                self.assertGreater(len(missed), fps)
+                self.assertEqual(Counter((f.head_w is not None, f.body_w is not None) for f in missed).most_common(1)[0][0], ("head" in parts, "body" in parts))
+                self.assertTrue(resumable(clip))
+                self.assertEqual(differences(clip, replay(clip)), [])
+                self.assertTrue(any(f.on for f in missed), "漏认的时候没有在跟，说明不了什么")
+
+    def test_a_body_box_that_is_left_behind(self):
+        """最后只认得出头和身体，或者只剩身体，再什么都认不出：主角还留着的一秒半里，身体框是旧的。喂回去的脸、头、身体，每一帧都要和当时认没认出来一样。"""
+        for left in ("头身", "身"):
+            with self.subTest(left):
+                now = lambda t: "脸头身" if t < 5 or t > 7.1 else left if t < 5.5 else ""
+                s = Watched(BOTH, WALK, seed=2, **{part: lambda t, off, name=name: name in now(t) for part, name in (("face", "脸"), ("head", "头"), ("body", "身"))}).run(8)
+                (clip,), c = s.log().clips, camera(BOTH)
+                self.assertGreater(sum(f.body_w is not None and not then["parts"][2] for f, then in zip(clip.frames, s.copied) if then["parts"]), 24, "没有留下旧的身体框，说明不了什么")
+                for k, (f, then) in enumerate(zip(clip.frames, s.copied)):
+                    read_back(c, f)
+                    self.assertEqual([v < 15 for v in c.read(VAR["people"] + 488 * f.person + 4, 3)] if f.person is not None else None, then["parts"], k)
+                self.assertEqual(differences(clip, replay(clip)), [])
+
     def test_a_lens_that_steps(self):
         """不微动的镜头，那时的估距也记下了，喂回去判断还是一样：追焦只听微动时的，一次都不起步。"""
         for fps in (24, 50):
@@ -749,6 +795,15 @@ class Again(unittest.TestCase):
             self.assertTrue(resumable(clip))
             again = replay(clip)
             self.assertEqual((differences(clip, again), focuslog.starts(again), {f.told for f in again.frames}), ([], [], {0}))
+
+    def test_from_the_very_first_frame(self):
+        """开录时正半按着快门，或者已经在跟：镜头的几个数、在不在跟，都接着当时的，不会多出几帧不一样，也不会多起步一次。"""
+        for name, start, held, at_first in (("半按着快门", 5.2, (5, 6), (0, 0)), ("已经在跟", 5, (99, 99), (1, 1))):
+            with self.subTest(name):
+                clip = Watched(BOTH, WALK, seed=3, rolling=lambda t: start < t < 9).held(*held).run(9.2).log().clips[0]
+                self.assertEqual(((clip.frames[0].ran, clip.frames[0].on), resumable(clip)), (at_first, True))
+                again = replay(clip)
+                self.assertEqual((differences(clip, again), focuslog.starts(again)), ([], focuslog.starts(clip)))
 
     def test_a_changed_rule_shows(self):
         """读数改了一点，判断就不一样：真的在重算，不是把记下的抄了一遍。"""
@@ -769,13 +824,16 @@ class Again(unittest.TestCase):
 
     def test_the_command(self):
         shots = [Take(v, WALK, seed=2, rolling=lambda t: t < 7).run(7.2).log() for v in (BOTH, LOG)]
+        shots.append(focuslog.Log("9.9", shots[0].clips, shots[0].total, shots[0].made))
         with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print") as said:
-            for name, log in zip("ab", shots):
+            for name, log in zip("abc", shots):
                 focuslog.save(log, Path(d) / f"{name}.csv")
                 main(Path(d) / f"{name}.csv")
         text = "\n".join(str(c.args[0]) for c in said.call_args_list)
         self.assertIn("每帧的判断和相机上记下的一模一样", text)
         self.assertIn("当时没有开追焦。现在的固件在这段素材上，会在这几秒起步：", text)
+        self.assertEqual(text.count("现在的固件是"), 1, "是同一版的不用说")
+        self.assertIn(f"这份是 9.9 记下的，现在的固件是 {info()['build']}：", text)
 
 
 class Told(unittest.TestCase):
@@ -798,7 +856,7 @@ class Told(unittest.TestCase):
             for bad in ("注意", "要改", "！", "一步一步"):
                 self.assertNotIn(bad, text)
             for want in (f"第 1 段：9.0 秒，{9 * fps - 1} 帧，", f"4K {fps}p 全画幅", "50 毫米，种类 5（通信方式 1），f/2.8，一个焦深 28 格，28 微米", "认脸：每秒漏认 0.00 秒", "微动的帧里", "人脸追焦开" if values is BOTH else "人脸追焦关",
-                         "核对台架的假设，50 毫米，种类 5（通信方式 1）、f/2.8，第 1 段合起来看：", "微动幅度：人站着时", "光圈：镜头报的和对焦抄走的是 761 和 761，合 f/2.80", "焦距：三处是 50/50/50 毫米", "没有当作在变焦"):
+                         "核对电脑上模拟时的假设，50 毫米，种类 5（通信方式 1）、f/2.8，第 1 段合起来看：", "微动幅度：人站着时", "光圈：镜头报的和对焦抄走的是 761 和 761，合 f/2.80", "焦距：三处是 50/50/50 毫米", "没有当作在变焦"):
                 self.assertIn(want, text)
 
     def test_the_trial_clip(self):
@@ -836,7 +894,7 @@ class Told(unittest.TestCase):
         self.assertIn("这一种镜头不微动", self.text(clip))
 
     def test_a_lens_that_should_not_wobble_does(self):
-        """种类 4 不微动，只有代码依据。录像时真的微动过的话，大声说出来，别的话也不能再照着“不微动”说。"""
+        """种类 4 不微动，依据是代码，和相机上看过的一小段。录像时真的微动过的话，大声说出来，别的话也不能再照着“不微动”说。"""
         clip = self.clip(BOTH, CLOSER, 10, seed=3, **STEPS)
         self.assertNotIn("！", self.text(clip))
         for f in clip.frames[40:60]:
@@ -890,7 +948,7 @@ class Told(unittest.TestCase):
                     self.command = "wobble", self.command[1] / 2, self.command[2]
                 return super()._travel()
         for f_number, wide in ((2.8, (18, 30)), (5.6, (40, 60))):
-            for cls, times, said in ((Take, 1, "和台架一样"), (Half, 0.5, "只有台架的一半")):
+            for cls, times, said in ((Take, 1, "和模拟的一样"), (Half, 0.5, "只有模拟的一半")):
                 with self.subTest(f_number=f_number, times=times):
                     clip = self.clip(cls=cls, f_number=f_number)
                     fit, line = focuslog.wobble([clip]), focuslog.checks([clip])[0]
@@ -910,7 +968,7 @@ class Told(unittest.TestCase):
                 got = focuslog.half_sharp(clips, name) * focuslog.microns(clips[0])
                 self.assertAlmostEqual(got, half * f_number / 2.8 + 15, delta=half * f_number / 2.8 * 0.15, msg=(f_number, blur, name))
             told = focuslog.checks(clips)[-1]
-            self.assertIn("照台架的假设，这样量出来应当是 " + {2.8: "80、115", 5.6: "145、215"}[f_number], told)
+            self.assertIn("照模拟时的假设，这样量出来应当是 " + {2.8: "80、115", 5.6: "145、215"}[f_number], told)
         self.assertIn("清晰度掉一半：没有糊到那么多", self.text(self.clip(metres=STILL, seconds=5)))
 
     def test_the_units_of_the_lens(self):
@@ -938,7 +996,7 @@ class Told(unittest.TestCase):
                 self.assertIn(said, self.text(clips[0]))
                 wobble, aperture, _, half = focuslog.checks(clips)
                 self.assertTrue(0.7 <= float(wobble.split(" 格，")[1].split(" ")[0]) <= 1.1, wobble)
-                self.assertIn("和台架一样", wobble)
+                self.assertIn("和模拟的一样", wobble)
                 self.assertIn(f"合 f/{f_number:.2f}，两个一样才对；镜头最大的是 {round(512 * math.log2(widest))}，合 f/{widest:.2f}", aperture)
                 for got, blur in zip(map(float, re.findall("([0-9]+) 微米", half)), (65, 100)):
                     self.assertAlmostEqual(got, blur * f_number / 2.8 + 15, delta=blur * f_number / 2.8 * 0.15)
@@ -966,7 +1024,7 @@ class Told(unittest.TestCase):
         nobody = lambda t, off: False
         cases = ((1, "光圈读到 0", dict(prepare=lambda c: c.w16(0x090C637A, 0))), (0, "这支镜头不给估距", dict(depth=None)), (1, "整段没有人脸框", dict(face=nobody, head=nobody, body=nobody)),
                  (1, "有人脸框，却没有一帧是当时认出来的脸", dict(face=nobody)), (1, "对焦区域不是人脸识别（编号 1）", dict(prepare=lambda c: c.w8(0x090C9454, 1))), (1, "不是 0，是 +2 和 -1", dict(prepare=lambda c: (c.w8(0x090C95E2, 7), c.w8(0x090C95E3, 2)))),
-                 (0, "规格却是 59.94", dict(prepare=lambda c: c.w8(0x090C9408 + 0x187, 7))), (1, "传感器每秒读 48 帧，是录像的两倍，每读一帧都对一次焦：相机只留得住最后 85 秒", dict(fps=48, prepare=lambda c: c.w8(0x090C9408 + 0x187, 1))),
+                 (0, "规格却是 59.94", dict(prepare=lambda c: c.w8(0x090C9408 + 0x187, 7))), (1, "传感器每秒读 48 帧，是录像的两倍，每读一帧都对一次焦：相机只留得住最后 80 秒", dict(fps=48, prepare=lambda c: c.w8(0x090C9408 + 0x187, 1))),
                  (0, "镜头不报行程", dict(prepare=lambda c: (c.w32(0x08AA9558, 0), [c.w32(0x0A092458 + 4 * i, v) for i, v in {0: 0xC0000000, 1: 0xC00000C8, 10: 0x3FFFFF37, 11: 0x3FFFFFFF}.items()]))))
         for fix, want, more in cases:
             with self.subTest(want):
@@ -990,7 +1048,7 @@ class Told(unittest.TestCase):
         def frames(start, **values): return lambda c: [setattr(f, k, v) for f in c.frames[start:] for k, v in values.items()]
         self.assertEqual(focuslog.troubles(made(120)), ([], []))
         for fix, want, change in ((1, "光圈中途变过", raw(aperture=(761, 761, 700, 761))), (1, "对焦方式不是 AFC（编号 4）", raw(mode=4)), (0, "镜头最大的光圈读到 0", raw(widest=(0, 0))), (0, "镜头最大的光圈读到 f/4.0，比现在的 f/2.8 还小", raw(widest=(1024, 1024))), (0, "认人头和身体的网络没有在跑", frames(0, network=0)), (0, "对焦看的有 67% 不是第 0 区", frames(40, zone=3)),
-                                  (0, "中间断过，最长 0.7 秒", lambda c: setattr(c.frames[50], "dt", 700)), (0, "没有看到它停", raw(frames=0)), (0, "录像分成了几个文件", files), (0, "这种镜头原厂不算焦深", raw(lens_kind=1)), (0, "这支镜头是种类 7，台架没有照它做过", raw(lens_kind=7)),
+                                  (0, "中间断过，最长 0.7 秒", lambda c: setattr(c.frames[50], "dt", 700)), (0, "没有看到它停", raw(frames=0)), (0, "录像分成了几个文件", files), (0, "这种镜头原厂不算焦深", raw(lens_kind=1)), (0, "这支镜头是种类 7，电脑上没有模拟过", raw(lens_kind=7)),
                                   (0, "开头的 5 帧已经被后面的盖掉了", lambda c: setattr(c, "lost", 5)), (0, "无穷远、一帧最多走一直在来回跳", raw(jumps=0b10010)), (0, "焦深、焦距、行程那几列前面的数不准", lambda c: setattr(c, "whole", False)),
                                   (0, "估距的答案 99 帧里只换了 1 次", lambda c: [setattr(f, k, v) for n, f in enumerate(c.frames[20:]) for k, v in dict(off=0.5, goal=2000 + n // 60).items()]),
                                   (1, "整段连续对焦都没有在跑", frames(0, ran=0)), (0, "有 60 帧（2.5 秒）连续对焦没有在跑", frames(60, ran=0))):
@@ -1034,8 +1092,8 @@ class Told(unittest.TestCase):
         shaking = F(half=lambda k: k // 40 % 2, wobble=30, near=lambda k: k // 2 % 2, narrow=0, lens=lambda k: 2000 + sum(j // 40 % 2 for j in range(k - 1)) + 30 * ((k - 2) // 2 % 2 * 2 - 1))
         self.assertLess(focuslog.swing(shaking, [k < 40 for k in range(240)])[0], 0.1, "微动自己来回的不算，只看它的中心")
         ratio, loose, n = focuslog.head_ratio(F(box=60, head_w=lambda k: 100 if k % 2 else 96, head_h=lambda k: 130 if k % 2 else 88, face=lambda k: k < 100))
-        self.assertEqual((ratio, n), (1.175, 100), "取宽、高里小的，乘 75%：75 和 66，各一半")
-        self.assertAlmostEqual(loose, 1.4826 * 0.075, delta=0.001)
+        self.assertEqual((round(ratio, 6), n), (1.225, 100), "只看宽，乘 75%：75 和 72，各一半")
+        self.assertAlmostEqual(loose, 1.4826 * 0.025, delta=0.001)
         bias, scatter = focuslog.calm(F(off=0.1, goal=lambda k: 2000 + 27.5 * (1 + (k % 3 - 1) * 0.5), lens=2000), [True] * 240)
         self.assertAlmostEqual(bias, 1, delta=0.01)
         self.assertAlmostEqual(scatter, 1.4826 * 0.5, delta=0.01)
@@ -1070,6 +1128,18 @@ class Told(unittest.TestCase):
         for k, f in enumerate(F):
             f.on, f.told = int(20 <= k < 120), 0
         self.assertEqual(focuslog.stuck(clip), ["第 0.8 秒起，追了 4.2 秒，估距一直没有核对完，只照着框走"])
+        for k, f in enumerate(F):
+            f.face, f.head_w = int(k % 10 < 3), 60 + k % 7 if k % 10 < 8 else None
+        self.assertEqual(focuslog.stuck(clip), ["第 0.8 秒起，追了 3.3 秒，估距一直没有核对完，只照着框走"], "脸时有时无，头框一直在变，偶尔什么都认不出：还是同一种")
+
+    def test_nobody_to_follow(self):
+        """他背过身去以后，还算在跟，可是没有框带着走，追焦已经放手：不能说成“只照着框走”。"""
+        gone = lambda t, off: t < 3.6
+        for depth in (estimate, None):
+            with self.subTest(depth=depth):
+                clip = self.clip(BOTH, TOWARD, 11, face=gone, head=gone, depth=depth)
+                self.assertGreater(sum(f.on and not f.told and f.ms > 3700 for f in clip.frames), 72, "没有三秒，说明不了什么")
+                self.assertEqual(focuslog.stuck(clip), [])
 
     def test_standing_and_walking(self):
         """站着的时候镜头来回多少，不把走动、刚停下还在追的那一秒算进去。"""
@@ -1163,6 +1233,8 @@ class Saved(unittest.TestCase):
         (self.folder / "b.mem").write_bytes(b"S5MEMORY123")
         with self.assertRaisesRegex(usb.CameraError, "不完整"):
             self.cam(None, "b.mem")
+        with self.assertRaisesRegex(usb.CameraError, "^没有找到 .*/没有.mem$"):
+            self.cam(None, "没有.mem")
 
     def test_another_version_in_the_camera(self):
         """相机上的程序和电脑上的源码对不上：解不开就整块存下来，说清楚怎么办，不拿错的格式去解。"""
@@ -1171,6 +1243,8 @@ class Saved(unittest.TestCase):
         code, text, _ = self.cam(t.c, "a.csv")
         self.assertEqual((code, [p.name for p in self.folder.iterdir()]), (1, ["a.mem"]))
         self.assertIn("换到编出那一版程序的源码，再运行 ./s5 cam", text)
+        self.assertIn("相机上还是 1.0.0 的话，那一版没有对焦记录：把卡上的程序更新到这一版，取一次电池，在菜单里打开“录像 → 对焦记录（测试用）”，再录，存的时候换一个名字", text,
+                      "1.0.0 的 ./s5 cam 不认 .mem，换到它的源码也读不出来；它存下的设置里没有这一项，更新以后是关着的")
         with mock.patch.object(Path, "home", lambda: self.folder):
             self.assertTrue(self.cam(None, "a.mem")[1].endswith("再运行 ./s5 cam ~/a.mem"), "贴到别处时不带用户名")
         memory = usb.Memory.load(self.folder / "a.mem")
@@ -1195,6 +1269,13 @@ class Saved(unittest.TestCase):
         self.assertEqual(self.cam(None, "c.mem")[0], 0, "换回那一版源码就好了")
         self.assertIsNone(usb.other_version(t.c.read))
 
+    def test_the_state_is_not_taken_from_another_version(self):
+        """追焦的状态，每一版的样子不一定相同，长度一样也可能错位。不是同一版就不存它，重算时从头认识；换回那一版再读，就有了。"""
+        t, taken = Tape(BOTH).roll(30).stop(), lambda: [len(c.state) for c in focuslog.load(self.folder / "a.csv").clips]
+        with mock.patch.object(build, "build_id", lambda: "9.9"):
+            self.assertEqual((self.cam(t.c, "a.csv")[0], taken()), (1, [0]))
+        self.assertEqual((self.cam(None, "a.mem")[0], taken()), (0, [info()["sizes"]["g_follow"]]))
+
     def test_the_program_was_not_loaded(self):
         """加载器只管启动段：主程序没有读好时它也记着“已载入”，那块内存是乱的，不能去解。"""
         c = camera(LOG)
@@ -1216,6 +1297,19 @@ class Saved(unittest.TestCase):
         self.assertIn("也可能是没有读对。原始的内存在 b.mem", text)
         (self.folder / "c.mem").write_bytes((self.folder / "b.mem").read_bytes())
         self.assertEqual((self.cam(None, "c.mem")[0], (self.folder / "c.mem").exists()), (1, True), "以前存下的不能删")
+
+    def test_it_is_not_mentioned_to_those_who_never_used_it(self):
+        """平常的 ./s5 cam 是看程序有没有载入的：没有用过对焦记录，就不提它，更不说到取电池。开着的，关掉以前录过的，才说。"""
+        text = self.cam(camera({}))[1]
+        self.assertIn("对焦记录（测试用）：关", text)
+        self.assertNotIn("\n对焦记录：", text)
+        self.assertNotIn("取过电池", text)
+        self.assertRegex(self.cam(camera(LOG))[1], "\n\n对焦记录：没有。打开以后录像才会记；读出来以前取过电池，也就没有了$")
+        t = Tape().roll(30).stop()
+        in_menu(t.c, "focus.log", 0)
+        text = self.cam(t.c)[1]
+        self.assertIn("对焦记录（测试用）：关", text)
+        self.assertIn("\n对焦记录：一共 1 段，30 帧", text)
 
     def test_what_has_to_be_changed_is_repeated_at_the_end(self):
         """小结很长，先试的那一段有要改的，最后几行里也看得到是哪一段。"""

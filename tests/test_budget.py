@@ -66,7 +66,7 @@ class Language(Limited):
 class Budget(Limited):
     def test_load(self):
         c = Camera()
-        self.within(840_000, c, c.load)                 # 主要是核对整个程序，每 1 KB 约 1,000 条；再把变量清零，对焦记录要留 127 KB，清它就占了 12 万条
+        self.within(840_000, c, c.load)                 # 核对整个程序，每 1 KB 约 1,300 条；再把变量清零，每 1 KB 约 750 条，对焦记录要留 118 KB，清它就占了近 9 万条
 
     def test_closed_menu_costs_nothing_noticeable(self):
         c = camera(BUSY)
@@ -88,9 +88,11 @@ class Budget(Limited):
         self.within(1_160_000, c, c.key, INFO)
         self.within(20_000, c, c.run, 1000)             # 菜单开着、没有操作
         self.within(1_300, c, c.key, BACK)
-        self.within(42_000, c, c.live_view)             # 对账并保存。文件里列着全部 LUT，多一个约 230 条
+        self.within(47_000, c, c.live_view)             # 对账并保存，卡上原来的文件只有三行。写的文件里列着全部 LUT，多一个约 230 条
         self.within(1_130_000, c, c.open_menu)          # 字都解好了
         self.within(2_220_000, c, c.key, INFO)
+        c.key(INFO), c.key(RIGHT), c.run(1000), c.key(BACK)
+        self.within(76_000, c, c.live_view)             # 平时的对账并保存：写以前先看卡上哪份完整，要读完上次写的那份
 
     def test_recording_hooks(self):
         """录制时每帧都有人来问画面尺寸，三处合计。录的不是我们加的规格时几乎不花时间。"""
@@ -99,18 +101,19 @@ class Budget(Limited):
         self.within(105, (r := Recorder({"video.unlock": 1}, area=APSC)).c, r.frame)
 
     def test_focus_hooks(self):
-        """对焦任务每帧跑一次，三处合计。"""
+        """对焦任务每帧跑一次，三处合计。一帧和一帧不一样，连着看一秒。"""
         still, toward = path((0, 2.5)), path((0, 5), (1.5, 5), (4, 2))
-        for limit, seconds, metres, face in ((410, 1.5, still, False), (1050, 1.5, still, True), (1090, 3.0, toward, True)):      # 没有人脸；人不动；正在跟
+        for limit, seconds, metres, face in ((470, 1.5, still, False), (1200, 1.5, still, True), (1250, 3.0, toward, True)):      # 没有人脸；人不动；正在跟
             s = Shot({"focus.face": 1}, metres, face=lambda t: face).run(seconds)
-            self.within(limit, s, s.frame)
+            for _ in range(24):
+                self.within(limit, s, s.frame)
         s = Shot({}, toward).run(3.0)
         self.assertEqual(s.count(s.frame), 0, "关着的时候，原厂走不到我们这里")
 
     def test_focus_log(self):
         """对焦记录每帧多花的，不管追焦开没开都差不多。没有在录像时几乎不花时间。"""
         toward = path((0, 5), (1.5, 5), (4, 2))
-        for values, filming, idle in (({"focus.log": 1}, 880, 385), ({"focus.face": 1, "focus.log": 1}, 1900, 1420)):
+        for values, filming, idle in (({"focus.log": 1}, 880, 385), ({"focus.face": 1, "focus.log": 1}, 2100, 1600)):
             s = Take(values, toward).run(2.0)
             for _ in range(24):
                 self.within(filming, s, s.frame)

@@ -7,10 +7,11 @@ __pycache__/
 monitor/S5Monitor.xcodeproj/project.xcworkspace/
 xcuserdata/
 
-# ./s5 cam 另存的表格和内存：不写文件夹的话，就落在这里
+# ./s5 cam、./s5 focus 另存的表格、内存和结果：不写文件夹的话，就落在这里
 /*.csv
 /*.mem
 /*.bin
+/*-结果.txt
 
 # 作者自己的记录，只留在本机
 /docs/camera-check-*.md

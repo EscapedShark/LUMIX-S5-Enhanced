@@ -4,9 +4,11 @@
 import struct
 import unittest
 
+from catalog.focus import FOCUS_LOG
 from tests.camera import STACK
 from tests.helpers import camera
-from tests.video import FILE_FORMAT, FILE_FORMATS, OUT, QUALITIES, SYSTEM_50, Follower, Screen, Sensor, hand_over, words
+from tests.video import FHD, FILE_FORMAT, FILE_FORMATS, OUT, P24, QUALITIES, SYSTEM_50, Follower, Screen, Sensor, hand_over, words
+from tools.focuslog import KEPT
 
 ALLOW_NTSC, ALLOW_PAL = 0x06462C34, 0x06462C40          # 放行名单的指针
 TIMING = 0x06720560                                     # 这种读法一帧的时序：行周期、另一个行周期、每帧行数
@@ -63,6 +65,17 @@ class Readout(unittest.TestCase):
     def test_stock_formats_keep_their_rate(self):
         """关着时原厂的每一种也过得了这一关，说明上面查的是对的。"""
         self.check({})
+
+    def test_how_long_the_focus_log_lasts(self):
+        """对焦记录的说明写着 24p 能放多久：传感器每读一次记一帧，而 24p 时有的规格每秒读 48 次。"""
+        c, lasts = camera(EVERYTHING), {}
+        c.w8(SYSTEM_50, 0)
+        for quality in self.offered(c, 0):
+            _, size, rate = FORMATS[quality]
+            for area, _, fps in self.readout(c, quality) if rate == P24 else ():
+                lasts.setdefault(not area and size != FHD, set()).add(round(KEPT / fps))
+        self.assertEqual(lasts, {True: {160}, False: {80}})
+        self.assertIn("24p 能放最后 80 秒，全画幅 4K 以上 160 秒。", FOCUS_LOG.help[2])
 
     def test_a_wrong_file_format_would_be_noticed(self):
         """旧版的“真 24.00p”把 6K 23.98p 的文件格式换成了 24.00 帧的那一种，菜单上看不出来。"""

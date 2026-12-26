@@ -19,8 +19,8 @@ FACE_FOLLOW = Setting("focus.face", T("人脸追焦（实验）", "Face follow (
       "Experimental. In video with continuous AF, the lens follows the size of the face box instead of waiting for the picture to go soft."),
     T("开：人走近、走远、前倾后仰时跟得更紧。要认出人脸；85mm f/1.8 这类镜头，坐着说话时建议关掉。",
       "On: keeps up better when people walk or lean. Needs a detected face. With an 85mm f/1.8 or similar, turn it off for sitting and talking."),
-    T("只对松下自家的 L 卡口镜头有用，适马等镜头开了也没有变化。拍照和手动对焦不变。",
-      "Panasonic L-mount lenses only; no effect with Sigma and others, in photos or in manual focus.")),
+    T("只对松下自家的 L 卡口镜头有用，适马等镜头开了也没有变化。120/100p、拍照、手动对焦时也不起作用。",
+      "Panasonic L-mount lenses only; no effect with Sigma and others, at 120/100p, in photos or in manual focus.")),
     needs={ANY: ("face_follow",)})
 
 FOCUS_LOG = Setting("focus.log", T("对焦记录（测试用）", "Focus log (test)"), (
@@ -28,6 +28,6 @@ FOCUS_LOG = Setting("focus.log", T("对焦记录（测试用）", "Focus log (te
       "For testing Face follow. Keeps a record of the focus of every video frame in memory, not on the card. Normally leave it off."),
     T("只记录，不动镜头：人脸追焦关着时，记的就是原厂自己的对焦。",
       "It only records and never moves the lens. With Face follow off, it records the factory focus."),
-    T("能放最后 4096 帧，24p 约 170 秒。关机以后还在，取出电池就没有了，请先接电脑读出来。",
-      "Holds the last 4096 frames, about 170 seconds at 24p. Switching off keeps it, removing the battery erases it, so read it out over USB first.")),
+    T("24p 能放最后 80 秒，全画幅 4K 以上 160 秒。关机以后还在，取出电池就没有了，请先接电脑读出来。",
+      "Holds the last 80 seconds at 24p, 160 in full-frame 4K or larger. Turning the camera off keeps it, taking the battery out erases it, so read it out over USB first.")),
     needs={ANY: ("face_follow", "focus_log")})

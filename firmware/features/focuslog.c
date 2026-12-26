@@ -7,7 +7,7 @@
 #include "focus.h"
 #include "stock.h"
 
-/* 每帧 30 字节，留着最后 4096 帧，放不下就盖掉最旧的；另外每段录像一份说明。诊断区只有一页，放说明和总数，逐帧的在变量里。
+/* 每帧 30 字节，留着最后 3840 帧，放不下就盖掉最旧的；另外每段录像一份说明。诊断区只有一页，放说明和总数，逐帧的在变量里。
  *
  * 先写好内容，再加总数：关机停在哪一步，算进总数的都是完整的。正在写的那一格，盖掉的是最旧的，所以每样都多留一格，读的时候最旧的
  * 一格不算。写完就清出缓存，关机时留在缓存里的靠不住。
@@ -19,13 +19,13 @@
  * 没有在连续对焦时也记，这时可能没有装镜头：只读固定地址上的变量，不调用问镜头的原厂函数。焦深、行程用最后一次连续对焦时读到的。
  *
  * 只有对焦任务会来，不需要锁。 */
-enum { KEPT = 4097, CLIPS = 17, STATES = 9, CHANGES = 193 };    /* 各有几格，留得住的少一个 */
+enum { KEPT = 3841, CLIPS = 17, STATES = 9, CHANGES = 193 };    /* 各有几格，留得住的少一个 */
 enum { STEPPING = 1, WOBBLING = 2 };    /* 对焦状态，见 af_state：不微动的镜头一步一步地走；微动 */
 enum { FOCAL, DEPTH = 3, LENS = 5, GAP = LENS };        /* focus_change 记的是 focus_lens 的第几项；GAP 是离上一帧多少毫秒，dt 放不下的时候 */
 enum { OFTEN = 8 };                     /* 一段里，同一项变过这么多次，就是它自己在来回跳 */
 enum { SETTLED = 1000 };                /* 毫秒：录了这么久，设置都换好了 */
 enum { AWAY = 3000 };                   /* 毫秒：这么久没有来过，是中间关掉了对焦记录。上一段什么时候停的不知道，再录就是新的一段 */
-enum { BODY = 0x38, PERSON = 0x55, STATE = 0x58, HEAD = 5 };    /* stock_subject 里，和 stock_people 的一个人里 */
+enum { BODY = 0x38, STATE = 0x58, HEAD = 5 };    /* stock_subject 里，和 stock_people 的一个人里 */
 enum { BEFORE, FIRST, LAST };           /* 文件号：开始时的，头一次变成的，最后的 */
 
 typedef struct {
@@ -123,7 +123,7 @@ void focuslog_wobble(int32_t half, int32_t added) {
 static void subject(uint32_t n) {
     Frame *f = &g_this.f;
     const volatile uint16_t *body = (const volatile uint16_t *)(const volatile void *)(stock_subject + BODY);
-    uint32_t person = stock_subject[PERSON], head = person < COUNT(stock_people) ? stock_people[person][HEAD] : 255u;
+    uint32_t person = stock_person, head = person < COUNT(stock_people) ? stock_people[person][HEAD] : 255u;
     f->box = (uint32_t)min32(stock_face_box[2], 511);
     f->seen = stock_face_seen != 0u;
     f->kind = stock_subject_kind;
@@ -134,9 +134,11 @@ static void subject(uint32_t n) {
     f->body_h = (uint32_t)min32(body[3], 255);
     uint32_t x = n % 3u ? body[0] : stock_face_box[0], y = n % 3u ? body[1] : stock_face_box[1];
     uint32_t left = 0, right = 0, top = 0, bottom = 0;
-    if (head < COUNT(stock_heads)) left = stock_heads[head][0], right = stock_heads[head][1], top = stock_heads[head][2], bottom = stock_heads[head][3];
-    f->head_w = (uint32_t)clamp((int32_t)(right - left), 0, 511);
-    f->head_h = (uint32_t)clamp((int32_t)(bottom - top), 0, 255);
+    if (head < COUNT(stock_head_boxes)) left = stock_head_boxes[head][0], right = stock_head_boxes[head][1], top = stock_head_boxes[head][2], bottom = stock_head_boxes[head][3];
+    int32_t across = (int32_t)(right - left), down = (int32_t)(bottom - top);
+    bool lying = focus_upright();           /* 相机竖着拿，头是横在画面里的 */
+    f->head_w = (uint32_t)clamp(lying ? down : across, 0, 511);
+    f->head_h = (uint32_t)clamp(lying ? across : down, 0, 255);
     if (n % 3u == 2u) x = (left + right) / 2u, y = (top + bottom) / 2u;
     f->x = (uint32_t)min32((int32_t)x, 511);
     f->y = (uint32_t)min32((int32_t)y / 2, 127);

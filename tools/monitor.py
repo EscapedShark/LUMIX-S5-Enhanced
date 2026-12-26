@@ -99,7 +99,7 @@ def record() -> Path:
         shutil.copyfile(fresh, out)
     if old:
         raise PhoneError(f"新的 App 没有取到（{why}），取到的是旧 App 的记录，在 {out.relative_to(ROOT)}。\n"
-                         f"App 换过标识。手机上还没有新的：运行 ./s5 monitor --phone 装上，打开用一次，再来取，旧的从手机上删掉就行。\n已经有新的：再取一次；{check}。")
+                         f"App 换过标识。手机上还没有新的：先把旧的从手机上删掉（装好以后两个长得一样），运行 ./s5 monitor --phone 装上，打开用一次，再来取。\n已经有新的：再取一次；{check}。")
     return out
 
 

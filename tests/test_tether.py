@@ -12,7 +12,7 @@ import unittest
 from PIL import Image, ImageOps
 from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0
 
-from tests.camera import Camera
+from tests.camera import VAR, Camera
 from tools import base, monitor, stock
 
 USB = 0x07F07000                            # 第 9 个分区 postboot5：和电脑、手机联机的那一层
@@ -88,7 +88,7 @@ class S5(Camera):
         """这样拿着相机：左右倾斜、俯仰，单位 0.1 度。算横的还是竖的，由原厂程序自己判断。"""
         way = self.call(0x0671CE86, roll & 0xFFFFFFFF, 0)
         self.w8(0x08A93978, 1)                                                                  # 传感器有读数了
-        self.write(0x08B18D88, struct.pack("<hhI", roll, pitch, way))
+        self.write(VAR["tilt"], struct.pack("<hhI", roll, pitch, way))
 
     def in_the_photo(self) -> int:
         """这样拿着拍一张，照片文件里写的是哪个方向。"""

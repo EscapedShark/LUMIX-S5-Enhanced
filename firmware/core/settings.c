@@ -103,7 +103,8 @@ static int32_t parse(const char *s, uint32_t bytes, Settings *to) {
     return -1;
 }
 
-/* 读一张卡上的 TXT 或者备份，顺便记下这张卡是不是只剩备份完整：两份都读时，要么先读备份，要么 TXT 不完整才读它。 */
+/* 读一张卡上的 TXT 或者备份，返回有几行没认出来。没有、不完整、读不出来，都返回 -1。
+ * 读到完整的，顺便记下这张卡是不是只剩备份完整：两份都读时，要么先读备份，要么 TXT 不完整才读它。 */
 static int32_t load_text(uint8_t drive, bool backup, Settings *to) {
     int32_t got = fs_load(drive, backup ? SETTINGS_BACKUP : SETTINGS_FILE, g_file, ROOM);
     int32_t unknown = got > 0 ? parse((const char *)g_file, (uint32_t)got, to) : -1;
@@ -162,7 +163,7 @@ int32_t settings_reload(void) {
     Settings loaded;
     int32_t unknown = load_text(keep.drive, false, &loaded);
     if (unknown < 0) {
-        (void)load_text(keep.drive, true, &loaded); /* 只剩备份完整的话要记下来：接着多半会按“保存设置”，不能先动它 */
+        (void)load_text(keep.drive, true, &loaded); /* 只剩备份完整的话先记下来：接着多半会按“保存设置”，那时万一读不出来，也不先动它 */
         return unknown;
     }
     replace(&loaded, false);
@@ -217,8 +218,12 @@ static uint32_t compose(void) {
     return t.used;
 }
 
-/* 先写备份：断电也好，写到一半出错也好，两份里至少有一份是完整的。上次只写成了备份的，接着写 TXT，不去动仅有的一份。 */
-static bool save_to(uint8_t drive, uint32_t bytes) {
+/* 先写备份：断电也好，写到一半出错也好，两份里至少有一份是完整的。只剩备份完整的，就从 TXT 写起，不去动仅有的一份。
+ * 是不是这样，每次都现看：卡也许换过，另一张卡载入时也没有看过。两份都没读到完整的，照上次记下的：也许只是这一次接触不良。 */
+static bool save_to(uint8_t drive) {
+    Settings any;
+    if (load_text(drive, false, &any) < 0) (void)load_text(drive, true, &any);
+    uint32_t bytes = compose(); /* 和上面用同一块缓冲，要看完再拼 */
     if (!keep.torn[drive] && !fs_save(drive, SETTINGS_BACKUP, g_file, bytes)) return false;
     keep.torn[drive] = 1;
     if (!fs_save(drive, SETTINGS_FILE, g_file, bytes)) return false;
@@ -232,11 +237,10 @@ static bool save_to(uint8_t drive, uint32_t bytes) {
  * 只有它写不进的话不自动补，标题栏请用户看过卡以后再存一次。 */
 bool settings_save(void) {
     uint32_t started = clock_ms();
-    bool wait = keep.save_failed && edited(); /* 和 compose() 用同一块缓冲，要先看 */
+    bool wait = keep.save_failed && edited();
     bool both = keep.all && card_has(keep.drive ^ 1u, PROGRAM_FILE);
-    uint32_t bytes = compose();
-    bool ok = !wait && save_to(keep.drive, bytes);
-    if ((!ok || both) && keep.spare != SPARE_SAVED) keep.spare = save_to(keep.drive ^ 1u, bytes) ? SPARE_SAVED : SPARE_FAILED;
+    bool ok = !wait && save_to(keep.drive);
+    if ((!ok || both) && keep.spare != SPARE_SAVED) keep.spare = save_to(keep.drive ^ 1u) ? SPARE_SAVED : SPARE_FAILED;
     if (keep.all || keep.spare == SPARE_SAVED) keep.behind = both && keep.spare != SPARE_SAVED; /* 自动存的不写另一张：上回没写进的，现在还是旧的 */
     keep.save_failed = !ok ? wait ? SAVE_EDITED : SAVE_FAILED : keep.behind ? SAVE_OTHER : 0;
     if (!wait) COUNT_UP(saves);
