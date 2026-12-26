@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import struct
-import subprocess
 import zlib
 from pathlib import Path
 
@@ -13,7 +12,7 @@ ROOT = stock.ROOT
 FW = ROOT / "firmware"
 OUT = ROOT / "build"
 GEN = OUT / "gen"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 FAST = {"canvas", "glyph"}              # 逐像素的代码用 -O2，其余 -Os
 INCLUDES = [GEN, FW / "platform", FW / "core", FW / "ui", FW / "features"]
 HEAD = struct.Struct("<8I")             # 底座加载器要求的文件头
@@ -43,6 +42,13 @@ def _checksum(data: bytes) -> int:
     return s
 
 
+def _put(path: Path, data: bytes) -> None:
+    """写好一整份再换上去：写卡的命令正好来读，也不会读到写了一半的。"""
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_bytes(data)
+    fresh.replace(path)
+
+
 def build() -> dict:
     toolchain.check_compiler()
     generate.write(GEN)
@@ -56,7 +62,9 @@ def build() -> dict:
     main = toolchain.link(obj, layout.MAIN_AT + MAIN_HEAD.size, layout.RAM_AT, layout.RAM_AT - layout.MAIN_AT - MAIN_HEAD.size)
     if main.bss > layout.DIAG_AT - layout.RAM_AT:
         raise toolchain.BuildError(f"变量 {main.bss} 字节，放不下")
-    body = MAIN_HEAD.pack(0x58355335, MAIN_HEAD.size + len(main.image), _checksum(main.image), main.symbols["main_entry"] | 1) + main.image
+    entry = main.symbols["main_entry"] | 1
+    checksum = _checksum(struct.pack("<I", entry) + main.image)     # 入口地址错一位也会跑飞，要算进去
+    body = MAIN_HEAD.pack(0x58355335, MAIN_HEAD.size + len(main.image), checksum, entry) + main.image
 
     # 启动段
     boot_obj = _compile([FW / "boot/boot.c", FW / "platform/fs.c", FW / "platform/mem.c"], "boot_entry", OUT / "boot", build)
@@ -71,13 +79,8 @@ def build() -> dict:
 
     dist = OUT / "card"
     dist.mkdir(parents=True, exist_ok=True)
-    (dist / layout.PROGRAM_FILE).write_bytes(blob)
+    _put(dist / layout.PROGRAM_FILE, blob)
     info = dict(build=build, sha256=stock.sha256(blob), file=len(blob), main=len(body), boot=len(seg), variables=main.bss,
                 symbols=main.symbols, sizes=main.sizes)
-    (OUT / "build.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
+    _put(OUT / "build.json", json.dumps(info, indent=1, ensure_ascii=False).encode())
     return info
-
-
-def commit() -> str:
-    r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
-    return r.stdout.strip()

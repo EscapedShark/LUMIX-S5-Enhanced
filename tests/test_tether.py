@@ -1,4 +1,4 @@
-"""手机上点画面对焦、按快门、相机竖过来时画面跟着转：命令由 App 真正的取景循环发出，由真正的原厂程序（V2.90 的联机层和主程序）在模拟器里收下照做。
+"""手机上点画面对焦、按快门、录像、相机竖过来时画面跟着转：命令由 App 真正的取景循环发出，由真正的原厂程序（V2.90 的联机层和主程序）在模拟器里收下照做。
 
 假相机（monitor/Tests/FakeCamera.swift）就是照这里看到的样子写的。
 """
@@ -16,11 +16,11 @@ from tests.camera import Camera
 from tools import base, monitor, stock
 
 USB = 0x07F07000                            # 第 9 个分区 postboot5：和电脑、手机联机的那一层
-FOCUS_AREA, FOCUS_MODE = 0x02000072, 0x02000071
 OK, REFUSED, WRONG, BUSY = 0x2001, 0x2002, 0x201D, 0x2019
 NAMES = {0: 0x06, 1: 0x08, 2: 0x09, 3: 0x0B, 6: 0x0D, 14: 0x11, 15: 0x12, 16: 0x13, 17: 0x14, 18: 0x15}      # 对焦区域：联机时的编号 -> 相机里的编号
 ASPECTS = {"3:2": (0x200, 0, 14, 320, 212), "16:9": (0x300, 0, 30, 320, 180), "1:1": (0x400, 40, 0, 240, 240), "4:3": (0x100, 0, 0, 320, 240)}      # 编号；画面在相机 320×240 的坐标里占哪一块
 SINGLE, CONTINUOUS, FLEXIBLE, MANUAL = 4, 5, 6, 3
+ROLLING = 0x08CC18D8                        # 正在录像
 
 usb = functools.lru_cache(maxsize=1)(lambda: base.part(9))
 
@@ -45,7 +45,7 @@ class S5(Camera):
         self.answers[0x06644EFE] = self.start_focus
         self.answers[0x066435A0] = lambda a: self.pressed.append(tuple(a[:2])) or 0             # 按下、松开机身上的一个键
         self.answers[0x066C192A] = lambda a: self.timers.append(tuple(a[:2])) or 0              # 过多久以后做一件事
-        self.focused, self.pressed, self.timers, self.changing, self.focusing, self.copied = [], [], [], 0, 0, 0.0
+        self.focused, self.pressed, self.timers, self.changing, self.focusing, self.starting, self.copied = [], [], [], 0, 0, 0, 0.0
         for at in (0x08CC57B8, 0x08CC1854):
             self.w8(at, NAMES[area])
         for at in (0x08CC84DD, 0x08CC5E1B):
@@ -54,7 +54,7 @@ class S5(Camera):
         self.w8(0x08CB0EF6, movie)                                                              # 现在是录像的档位：主程序里有两份
         self.w8(0x08CC5488, 4 if movie else 0)
         self.w8(0x08AA0AAE, 1)                                                                  # 卡槽 1 里有卡
-        self.w8(0x08CC18D8, rolling)
+        self.w8(ROLLING, rolling)
         for at in (0x08CC182E, 0x08CC1B98):
             self.w16(at, ASPECTS[aspect][0])
         for at, value in ((0x08CB0F64, 1), (0x08AA1038, 1), (0x08CC553C, 1), (0x08CA8173, 1), (0x062AFA66, 1), (0x08AAC4A4, 1)):     # 装着镜头；停在取景；可以对焦
@@ -107,6 +107,9 @@ class S5(Camera):
     def answer(self, code, item, data) -> tuple[int, bytes]:
         """相机收到一条命令，返回应答码和数据。只管取景和会话的几条由这里回答，其余都是原厂程序。"""
         room, out, size, copy = 0x0C300000, 0x0C301000, 0x0C302000, 0x0C303000
+        if self.starting:                                                                       # 按下录像键以后，再来几条命令才真的录起来
+            self.starting -= 1
+            self.w8(ROLLING, not self.starting)
         if code in (0x9403, 0x9404, 0x9405, 0x9416):
             self.w32(0x08AA1124, 0x10 if self.changing else 0xFF)
             self.changing = max(0, self.changing - 1)
@@ -127,10 +130,12 @@ class S5(Camera):
             self.w8(0x08AA6DBC, self.focusing > 0)                                              # 上一次对焦还没有完
             self.focusing = max(0, self.focusing - 1)
             return OK if self.call(0x07F6070A, item, 0, 0) else REFUSED, b""
+        if code == 0x940C:
+            return OK if self.call(0x07F60BF0, item, 0) else REFUSED, b""
         if code == 0x9416:
             return OK if self.call(0x07F613EA, room, out) else WRONG, b""
         if code == 0x9414 and item == 0x12000013:
-            return OK, struct.pack("<IIH", item, 2, self.r8(0x08CC18D8))
+            return OK, struct.pack("<IIH", item, 2, self.r8(ROLLING))
         return (OK, self.frame(b"\xff\xd8\xff\xdb")) if code == 0x9706 else (OK if code in (0x9102, 0x9103, 0x9412) else REFUSED, b"")
 
     def use(self, *steps) -> str:
@@ -238,6 +243,54 @@ class Shutter(unittest.TestCase):
         cam = S5()
         cam.changing = 99
         self.assertIn("现在不能拍照", cam.use("shoot"))
+        self.assertEqual(cam.pressed, [])
+
+
+class Record(unittest.TestCase):
+    KEY, START, STOP = (0x800, 3), 0x07000011, 0x07000012       # 机身的录像键；手机发的两条命令
+
+    @staticmethod
+    def camera(late=1, rolling=False) -> S5:
+        """能录像的相机。late：按下录像键以后，再来几条命令才真的录起来。"""
+        cam = S5(movie=True, rolling=rolling, aspect="16:9")
+        cam.stopped = 0
+        cam.answers |= dict.fromkeys((0x066A7C14, 0x0664BD94, 0x0664B570), 1)       # 原厂开始之前要看的几样（卡、画质这些），当作都好
+
+        def press(a):
+            cam.pressed.append(tuple(a[:2]))
+            cam.starting = late
+            return 0
+
+        def stop(_):
+            cam.stopped += 1
+            cam.w8(ROLLING, 0)
+            return 0
+        cam.answers |= {0x066435A0: press, 0x066B2D80: stop}
+        return cam
+
+    def test_the_button_presses_the_key_once_and_the_stop_stops(self):
+        for late in (1, 5):                                                         # 按停止时已经录起来了；还没有，相机先不理，App 等一下再停
+            with self.subTest(late=late):
+                cam = self.camera(late)
+                self.assertNotIn("failed", cam.use("record", "stop", "wait"))
+                self.assertEqual((cam.pressed, cam.stopped, cam.starting, cam.r8(ROLLING)), ([self.KEY], 1, 0, 0))
+
+    def test_what_the_camera_does_with_the_wrong_one(self):
+        """App 靠的是这几条：停止不会变成开始；正在录时开始不算；刚按下、还没有录起来时再说开始，会再按一下键，所以只能发一次。"""
+        cam = self.camera()
+        self.assertEqual((cam.answer(0x940C, self.STOP, b"")[0], cam.pressed, cam.stopped), (REFUSED, [], 0))
+        cam = self.camera(rolling=True)
+        self.assertEqual((cam.answer(0x940C, self.START, b"")[0], cam.pressed, cam.r8(ROLLING)), (REFUSED, [], 1))
+        cam = self.camera(late=9)
+        self.assertEqual(([cam.answer(0x940C, self.START, b"")[0] for _ in range(2)], cam.pressed), ([OK, OK], [self.KEY] * 2))
+
+    def test_when_the_body_was_first_or_it_cannot(self):
+        cam = self.camera(rolling=True)                                             # 机身上已经在录了，手机上才按：什么都不用发
+        said = cam.use("record", "wait")
+        self.assertNotIn("failed", said)
+        self.assertEqual((cam.pressed, cam.r8(ROLLING)), ([], 1))
+        cam = S5(movie=True, aspect="16:9")                                         # 原厂看过，说不能录
+        self.assertIn("开始录像没有成功", cam.use("record", "wait"))
         self.assertEqual(cam.pressed, [])
 
 

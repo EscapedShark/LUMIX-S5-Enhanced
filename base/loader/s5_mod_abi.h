@@ -1,4 +1,3 @@
-// RULES-ACTIVE-GLOBAL
 #ifndef S5_MOD_ABI_H
 #define S5_MOD_ABI_H
 
@@ -12,6 +11,7 @@
  * - 0x07150000 .. 0x071F7FFF (672 KB): 8 independent SD-card .S5P plugin slots (A:\S5_MODS\*.S5P)
  * - 0x071F8000 .. 0x071FFFFF ( 32 KB): Shared plugin status / dynamic tables
  * - 0x07200000 .. 0x07203FFF ( 16 KB): Module runtime state (CcState, 100 LUT list, 0xBEEF buf, BootGuard)
+ * This is how the base was planned. S5_MOD.BIN now uses 0x07100000 .. 0x071FFFFF by itself (tools/layout.py) and there are no .S5P plugins.
  */
 #define S5_LOADER_CODE_ADDR       0x070F8000u
 #define S5_BASE_ID_STATIC_ADDR    0x070FBFC0u  /* 64B static base version block inside 03_program */

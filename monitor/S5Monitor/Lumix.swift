@@ -65,7 +65,7 @@ enum LumixError: Error, Equatable, CustomStringConvertible {
 }
 
 /// 松下相机“PC(Tether)”模式的协议。编号和格式出自 libgphoto2、Tethr 和 lumix-USB-tether-monitor-android 三个开源项目，
-/// 后者在 S5 上实测过。“对焦框放到画面的这一处”这几个项目里都没有，是从 S5 V2.90 固件里读出来的。对焦和拍照的命令，tests/test_tether.py 都交给原厂程序跑过。
+/// 后者在 S5 上实测过。“对焦框放到画面的这一处”这几个项目里都没有，是从 S5 V2.90 固件里读出来的。对焦、拍照和录像的命令，tests/test_tether.py 都交给原厂程序跑过。
 ///
 /// 只负责把一件事翻译成命令。什么时候做、出错怎么办，由 LiveSession 决定。
 struct Lumix: Sendable {
@@ -87,6 +87,8 @@ struct Lumix: Sendable {
     }
 
     static let maker = 0x04DA                       // 松下的 USB 厂商编号
+    /// 叫这样的名字，就是松下的相机。
+    static func named(_ name: String) -> Bool { name.hasPrefix("DC-") || ["lumix", "panasonic"].contains(where: name.localizedCaseInsensitiveContains) }
     static let needsReply: UInt16 = 0xC101, saved: UInt16 = 0xC108      // 相机的通知：要回一声的；卡里多了一个文件
     static let manual: UInt16 = 3                   // 对焦方式：手动
     static let allPoints: UInt16 = 1                // 对焦区域：225 点
@@ -135,14 +137,17 @@ struct Lumix: Sendable {
     enum Picture: Equatable, Sendable {
         case frame(Frame)
         case busy                       // 相机说还没有
+        case refused(LumixError)        // 相机不肯给，说了为什么
         case strange(Data)              // 给了东西（也可能是空的），但里面没有画面
     }
 
     /// 最新的一帧。
     func picture() async throws -> Picture {
-        let reply = try await ask("取画面", Command.picture, accept: [PTPReply.busy])
-        if reply.code == PTPReply.busy { return .busy }
-        return Self.frame(in: reply.data).map(Picture.frame) ?? .strange(reply.data)
+        do {
+            let reply = try await ask("取画面", Command.picture, accept: [PTPReply.busy])
+            if reply.code == PTPReply.busy { return .busy }
+            return Self.frame(in: reply.data).map(Picture.frame) ?? .strange(reply.data)
+        } catch let error as LumixError where error != .closed { return .refused(error) }
     }
 
     /// 一帧前面有几段说明，每段是编号 4、长度 4、内容，内容的前 4 个字节是版本（固件 0x07F6A1E4）。用到三段：

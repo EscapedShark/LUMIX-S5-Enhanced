@@ -6,7 +6,7 @@ import struct
 import catalog
 from catalog.model import Word
 from tools import font, layout
-from tests.camera import ALIAS, DOWN, IMG, NEXT, RIGHT, Camera, info
+from tests.camera import ALIAS, DOWN, IMG, NEXT, OK, RIGHT, Camera, info
 
 INDEX = {s.key: i for i, s in enumerate(catalog.SETTINGS)}
 PAGES = [p.title for p in catalog.PAGES]
@@ -37,7 +37,7 @@ def settings(c: Camera) -> dict:
 def on_card(files: dict):
     """卡上的文件会给出什么设置：先看 TXT，再看 BAK；都不完整时为 None。"""
     for name in (layout.SETTINGS_FILE, layout.SETTINGS_BACKUP):
-        text = files.get(name, b"").decode("utf-8")
+        text = files.get(name, b"").decode("utf-8", "replace")      # 写到一半的，可能断在一个字中间
         if text.endswith("\nend\n"):
             found = dict(line.split("#")[0].split(" = ") for line in text.splitlines() if " = " in line and not line.startswith("#"))
             return {**NO_SETTINGS, **{k: int(v) for k, v in found.items()}}
@@ -49,6 +49,32 @@ def flags(c: Camera) -> dict:
     return dict(boot=boot, drive=drive, unsaved=unsaved, save_failed=failed, apply_later=later)
 
 
+class Cards:
+    """从现在起，记下在哪张卡上打开了哪个文件来读、来写。locked 里的卡槽写不进（写保护），读照常；half 里的文件写到一半出错。"""
+    def __init__(self, c: Camera, locked="", half=()):
+        self.c, self.locked, self.half, self.read, self.written = c, locked, half, [], []
+        c.on_fs_open, c.on_fs_write = self.open, self.write
+
+    def open(self, a):
+        file, reading = (chr(a[0]), self.c.text(a[2])), a[3] & 0xFFFF == 1
+        if reading:
+            self.read.append(file)              # 没有这个文件也算读过
+        elif file[0] in self.locked:
+            return 0xA601
+        failed = Camera.on_fs_open(self.c, a)
+        if not reading and not failed:
+            self.written.append(file)
+        return failed
+
+    def write(self, a):
+        files, name, _ = self.c.open_files[a[0]]
+        slot = next(k for k, v in self.c.card.items() if v is files)
+        if (slot, name) not in self.half:
+            return Camera.on_fs_write(self.c, a)
+        files[name] += self.c.read(a[1], a[3] // 2)
+        return 0xA40C
+
+
 def wrong_glyphs(c: Camera) -> tuple[int, list]:
     """（已经解开几个字，其中和字库不一样的）。"""
     names, every = info()["symbols"], font.glyphs()
@@ -56,14 +82,24 @@ def wrong_glyphs(c: Camera) -> tuple[int, list]:
     return sum(have), [ch for n, (ch, _, right) in enumerate(every) if have[n] and bits[n * font.BYTES:(n + 1) * font.BYTES] != right]
 
 
-def drawn(c: Camera) -> list[tuple[str, int, int, int]]:
-    """最近一帧画的每一段文字，按画的次序：(文字, 左, 上, 宽)。"""
+def _frame(c: Camera) -> tuple[int, list]:
+    """（最近一帧的记录在哪里，里面的每一条：左、上、宽、高、颜色、文字从哪里开始……）。"""
     names, one = info()["symbols"], info()["sizes"]["g_list"] // 2
     at = names["g_list"] + one * c.r32(names["g_now"])
+    return at, list(struct.iter_unpack("<4h4H", c.read(at, 16 * c.r32(at + one - 8))))
+
+
+def drawn(c: Camera) -> list[tuple[str, int, int, int]]:
+    """最近一帧画的每一段文字，按画的次序：(文字, 左, 上, 宽)。"""
+    at, commands = _frame(c)
     codes, glyphs = [ch for ch, _, _ in font.glyphs()], struct.unpack("<1024H", c.read(at + 256 * 16, 2048))
-    commands = struct.iter_unpack("<4h4H", c.read(at, 16 * c.r32(at + one - 8)))
     return [("".join(codes[g] for g in glyphs[start:glyphs.index(0xFFFF, start)]), x, y, w)
             for x, y, w, _, _, start, _, _ in commands if start != 0xFFFF]
+
+
+def boxes(c: Camera) -> list[tuple[int, int, int, int]]:
+    """最近一帧画的每一个矩形：(左, 上, 宽, 高)。"""
+    return [command[:4] for command in _frame(c)[1] if command[5] == 0xFFFF]
 
 
 def texts(c: Camera) -> list[str]: return [text for text, *_ in drawn(c)]
@@ -87,6 +123,12 @@ def turn(c: Camera, key: str, times=1) -> Camera:
         c.key(DOWN)
     for _ in range(times):
         c.key(RIGHT)
+    return c
+
+
+def choose(c: Camera, key: str) -> Camera:
+    """打开菜单，走到那一行，按 SET。"""
+    turn(c, key, times=0).key(OK)
     return c
 
 

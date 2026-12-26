@@ -40,8 +40,8 @@ static int32_t value_left(int32_t w, uint32_t lang) { return value_right(w) - va
 
 bool row_adjustable(const Row *row) { return row->kind == ROW_SETTING; }
 
-/* 确认框的两个按钮。 */
-enum { BUTTON_W = 270, BUTTON_H = 96, BUTTON_DOWN = 60, BUTTON_OFF = 165 };
+/* 确认框的两个按钮。要在“恢复默认设置”那一行的下面：手指在那一行上多点了一下，不能正好点中“确认”。 */
+enum { BUTTON_W = 270, BUTTON_H = 96, BUTTON_DOWN = 192, BUTTON_OFF = 165 };
 
 /* ---- 触摸命中 ---- */
 
@@ -89,7 +89,11 @@ static void draw_status(const Scene *s, int32_t w, uint16_t accent) {
         [NOTICE_SAVE_FAILED] = { "没有保存成功，请检查存储卡", "Not saved. Check the card" },
         [NOTICE_RESET] = { "已恢复默认设置", "Defaults restored" },
         [NOTICE_RELOADED] = { "已重新读取设置", "Settings reloaded" },
-        [NOTICE_RELOAD_FAILED] = { "没有读到完整的设置文件", "No complete settings file" },
+        [NOTICE_RELOAD_FAILED] = { "程序卡上没有完整的 S5X.TXT", "Program card: no complete S5X.TXT" },
+        [NOTICE_SAVED_SPARE] = { "程序卡写不进，已存到另一张卡", "Saved to the other card only" },
+        [NOTICE_OTHER_FAILED] = { "另一张卡写不进，请检查后再保存", "Other card not saved. Check & retry" },
+        [NOTICE_SAVE_LATER] = { "录完会自动保存", "Will be saved after recording" },
+        [NOTICE_RELOAD_LATER] = { "正在录像，停止后再读取", "Stop recording, then reload" },
     };
     uint32_t lang = language(&s->settings);
     char buffer[48];
@@ -97,21 +101,36 @@ static void draw_status(const Scene *s, int32_t w, uint16_t accent) {
     uint16_t ink = INK_DIM;
     Text t = { buffer, sizeof(buffer), 0 };
     text_add(&t, "");
-    if (s->notice) {
+    if (s->notice == NOTICE_UNKNOWN_LINES) {
+        text_add(&t, pick(lang, "S5X.TXT 有 ", "S5X.TXT bad lines: "));
+        text_number(&t, s->lines);
+        text_add(&t, pick(lang, " 行没认出，用默认值", ". Defaults used"));
+        ink = INK_ALERT;
+    } else if (s->notice) {
+        bool good = s->notice == NOTICE_SAVED || s->notice == NOTICE_RESET || s->notice == NOTICE_RELOADED || s->notice == NOTICE_SAVE_LATER;
         text = notices[s->notice][lang];
-        ink = s->notice == NOTICE_SAVE_FAILED || s->notice == NOTICE_RELOAD_FAILED ? INK_ALERT : accent;
+        ink = good ? accent : INK_ALERT;
     } else if (s->later) {
         text = pick(lang, "正在录像，停止后生效", "Takes effect after recording");
         ink = INK_ALERT;
+    } else if (s->save_failed == SAVE_EDITED) { /* 没存好的只有这里说；没生效的，那一行自己也是红的 */
+        text = pick(lang, "S5X.TXT 改过，请重新读取或保存", "S5X.TXT was edited. Reload or save");
+        ink = INK_ALERT;
+    } else if (s->save_failed == SAVE_FAILED) {
+        text = s->spare ? notices[NOTICE_SAVED_SPARE][lang] : pick(lang, "设置还没有保存到存储卡", "Settings not saved to card");
+        ink = INK_ALERT;
+    } else if (s->save_failed == SAVE_OTHER) {
+        text = notices[NOTICE_OTHER_FAILED][lang];
+        ink = INK_ALERT;
+    } else if (s->missing == 1u && s->lut_idle == LUT_GONE) { /* 只是卡上没有那个 LUT，不是哪一组改动出了问题 */
+        text = pick(lang, "选的 LUT 不在存储卡上", "Chosen LUT is not on the card");
+        ink = INK_ALERT;
     } else if (s->missing) {
         text_number(&t, s->missing);
-        text_add(&t, pick(lang, " 组改动没能生效", " not applied"));
-        ink = INK_ALERT;
-    } else if (s->save_failed) {
-        text = pick(lang, "设置还没有保存到存储卡", "Settings not saved to card");
+        text_add(&t, pick(lang, " 组改动没能生效", " change(s) not applied"));
         ink = INK_ALERT;
     } else if (s->unsaved) {
-        text = pick(lang, "回到取景后自动保存", "Will save in Live View");
+        text = s->recording ? notices[NOTICE_SAVE_LATER][lang] : pick(lang, "回到取景后自动保存", "Will save in Live View");
     } else if (s->whole) {
         text = pick(lang, "已生效", "Active");
     }
@@ -141,6 +160,7 @@ static bool value_text(const Scene *s, const Row *row, Text *t) {
         return true;
     }
     text_add(t, row->value[lang]);
+    if (row->id == A_RELOAD) text_number(t, s->slot); /* 两张卡时，看得出读的是哪张 */
     return false;
 }
 
@@ -191,8 +211,8 @@ static void draw_foot(const Scene *s, int32_t h) {
         [LUT_NOT_CHOSEN] = { "还没有选 LUT，请先选一个", "No LUT chosen yet. Pick one first" },
         [LUT_PAUSED] = { "按过 Fn，这一段没有套 LUT", "Fn pressed: clip has no LUT" },
         [LUT_WANTS_VLOG] = { "这个 LUT 只用于 V-Log，请先换格调", "This LUT needs Photo Style V-Log" },
-        [LUT_NOT_FOR_VLOG] = { "格调是 V-Log，请选“V-Log”开头的", "Photo Style is V-Log: pick a V-Log LUT" },
-        [LUT_NOT_FOR_HLG] = { "格调是 HLG，不能套 LUT，请先换格调", "No LUT with HLG. Change Photo Style" },
+        [LUT_NOT_FOR_VLOG] = { "格调是 V-Log，请选给 V-Log 做的 LUT", "Photo Style is V-Log: pick a V-Log LUT" },
+        [LUT_NOT_FOR_HLG] = { "HLG 不能套 LUT，请换格调，或关掉“HLG照片”", "HLG: change Photo Style or turn off HLG Photo" },
         [LUT_FILTER] = { "请先关掉“滤镜效果”", "Turn off Filter Effect first" },
         [LUT_GONE] = { "存储卡上没有这个 LUT，请换一个", "This LUT is not on the card. Pick another" },
     };
@@ -219,7 +239,9 @@ static void draw_foot(const Scene *s, int32_t h) {
         text_add(&t, "    ");
     }
     text_add(&t, say ? say : which ? pick(lang, "左右 换一个    SET 换一组", "◀▶ Change    SET Next group")
-                                   : pick(lang, "拨盘 换页    上下 选择    左右 调整    SET 确认", "Dial Page    ▲▼ Row    ◀▶ Change    SET OK"));
+                         : setting ? pick(lang, "拨盘 换页    上下 选择    左右或 SET 调整", "Dial Page    ▲▼ Row    ◀▶ or SET Change")
+            : row->id == A_ABOUT ? pick(lang, "拨盘 换页    上下 选择", "Dial Page    ▲▼ Row") /* 这一行只是给人看的 */
+                                   : pick(lang, "拨盘 换页    上下 选择    SET 确认", "Dial Page    ▲▼ Row    SET OK"));
     canvas_text(MARGIN, foot_text(h), buffer, ink);
 }
 
@@ -303,9 +325,9 @@ static void button(int32_t x, int32_t y, const char *text, uint16_t ink) {
 static void draw_confirm(const Scene *s, int32_t w, int32_t h, uint16_t accent) {
     uint32_t lang = language(&s->settings);
     int32_t y = h / 2;
-    centered(w / 2, y - 156, pick(lang, "恢复默认设置？", "Restore defaults?"), accent);
-    centered(w / 2, y - 82, pick(lang, "全部增强功能会关闭，设置文件也会重写。", "This turns off every feature and resets S5X.TXT."), INK_TEXT);
-    centered(w / 2, y - 26, pick(lang, "照片、视频和其他文件不受影响。", "Photos, videos and other files are not touched."), INK_TEXT);
+    centered(w / 2, y - 120, pick(lang, "恢复默认设置？", "Restore defaults?"), accent);
+    centered(w / 2, y - 46, pick(lang, "全部增强功能会关闭，设置文件也会重写。", "This turns off every feature and resets S5X.TXT."), INK_TEXT);
+    centered(w / 2, y + 10, pick(lang, "照片、视频和其他文件不受影响。", "Photos, videos and other files are not touched."), INK_TEXT);
     button(w / 2 - BUTTON_OFF, y + BUTTON_DOWN, pick(lang, "SET 确认", "SET Restore"), accent);
     button(w / 2 + BUTTON_OFF, y + BUTTON_DOWN, pick(lang, "BACK 取消", "BACK Cancel"), INK_TEXT);
 }

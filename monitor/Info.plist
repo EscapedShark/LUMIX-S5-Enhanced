@@ -36,7 +36,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>用来连接数据线另一头的相机，显示它的取景画面，控制录像和对焦。不使用手机自己的摄像头。</string>
+	<string>用来连接数据线另一头的相机，显示它的取景画面，控制拍照、录像和对焦。不使用手机自己的摄像头。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

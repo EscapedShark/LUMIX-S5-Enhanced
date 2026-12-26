@@ -19,7 +19,8 @@ def features() -> str:
         for r in p.rows:
             out += ["", f"### {_both(r.label)}", "", *(f"- {h}" for h in r.help)]
             if isinstance(r, Setting):
-                values = "、".join(f"{i} {v}" + ("（默认）" if i == r.default else "") for i, v in enumerate(r.values))
+                choices = catalog.color.CHOICES.items() if r.key == "color.lut" else enumerate(r.values)     # LUT 按菜单里的次序
+                values = "、".join(f"{i} {v}" + ("（默认）" if i == r.default else "") for i, v in choices)
                 out.append(f"- 设置文件：`{r.key}`，取值 {values}")
                 for want, groups in r.needs.items():
                     out.append(f"- 改动（{'开启时' if want == ANY else r.values[want]}）：" + "、".join(f"`{g}`" for g in groups))

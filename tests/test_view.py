@@ -7,8 +7,8 @@ import unittest
 from unicorn import UC_HOOK_MEM_READ
 from unicorn.arm_const import UC_ARM_REG_CPSR
 
-from tests.camera import ALIAS, BACK, RIGHT, VAR
-from tests.helpers import camera, turn
+from tests.camera import ALIAS, BACK, RIGHT, VAR, Camera
+from tests.helpers import INDEX, SETTINGS_AT, camera, turn
 
 REQUESTS, SWITCHING = VAR["view_requests"], VAR["view_switching"]
 ON = {"view.hz120": 1}
@@ -32,15 +32,16 @@ def row(c, n):
 
 
 class Sensor:
-    """正在进行平常取景的相机。"""
-    def __init__(self, values):
-        self.c = c = live(camera(values))
+    """正在进行平常取景的相机。values 是一份设置，或者一台已经开着的相机；重新套用时查模式表第 line 行。"""
+    def __init__(self, values, line=0):
+        self.c = c = live(values if isinstance(values, Camera) else camera(values))
         c.real = [(0x066642B8, 0x06664544), (0x066645A2, 0x0666471C), (0x06664DC2, 0x06664DF2),              # 状态机与请求队列
                   (0x0649DFA4, 0x0649E190), (0x0649E40C, 0x0649E618), (0x0649F1AC, 0x0649F1B4),                    # 查模式表
                   (0x0649F8FE, 0x0649F930), (0x0649F976, 0x0649FA32), (0x0672D660, 0x0672D6E0),             # 提交、核对
                   (0x066C19E8, 0x066C19FC), (0x06680752, 0x0668076C), (0x066807D4, 0x066807E4)]
         c.answers = {0x066C19E2: lambda a: -c.now * 54000 // 32,        # 倒着走的计数器
-                     0x065A254E: 1, 0x065A2654: 1, 0x0651FBA4: 0, DO_NOTHING: 0}       # 传感器已经停下；新画面已经稳定
+                     0x065A254E: 1, 0x065A2654: 1, 0x0651FBA4: 0, DO_NOTHING: 0,       # 传感器已经停下；新画面已经稳定
+                     0x0649DF88: line}
         for i in (0, 1):
             c.write(VIEWS + 0x40 * i, struct.pack("<9I", 0, 0, *[DO_NOTHING | 1] * 7))
         c.w32(NAMES, VIEWS)
@@ -151,6 +152,23 @@ class Restart(unittest.TestCase):
         s.c.raw(up=1)
         self.assertEqual((row(s.c, 0)[1:], s.c.r32(REQUESTS), s.c.diag("view_restarts")), (STOCK_60, IN_USE, 0))
 
+    def test_a_table_left_half_written_is_put_right_at_the_next_start(self):
+        """关机停在第 0 行的两次写之间：下次开机，取景先照这张表启动；我们的程序一运行就写完（或者撤完），再请原厂重新套用。"""
+        for value, after in ((1, HZ_120), (0, STOCK_60)):
+            s = Sensor({})
+            c = s.c
+            c.w8(SETTINGS_AT + INDEX["view.hz120"], value)
+            c.write(0x06FAF800, struct.pack("<2I", *HZ_120[1:3]))
+            c.restart()
+            self.assertTrue(live(c, AGAIN) and s.switch())
+            s.finish()
+            self.assertEqual(s.in_use, (*HZ_120[:3], STOCK_60[3]))
+            c.stock_frame()
+            self.assertEqual((row(c, 0)[1:], c.r32(REQUESTS)), (after, AGAIN))
+            s.switch()
+            s.finish()
+            self.assertEqual(s.in_use, after)
+
     def test_looking_and_changing_happen_in_one_go(self):
         """看过“没有在切换”之后就关着中断一口气改完：中间被打断的话，切换可能趁机开始。"""
         c, seen = live(camera({})), []
@@ -167,8 +185,8 @@ class Restart(unittest.TestCase):
     def test_other_settings_do_not_wait_for_the_view(self):
         c = live(camera({}))
         c.w32(SWITCHING, WAITING)
-        turn(c, "burst.photo6k")
-        self.assertEqual(c.r16(0x06A0780C), 3)
+        turn(c, "video.unlimited")
+        self.assertEqual(c.r16(0x068261B6), 0x2000)
 
 
 class Asking(unittest.TestCase):

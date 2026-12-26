@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -31,8 +32,12 @@ def program(name: str, sources: list[Path], *flags: str, platform: str = "macosx
         r = subprocess.run(["xcrun", "--sdk", platform, "swiftc", "-O", *flags, *map(str, sources), "-o", str(fresh)], capture_output=True, text=True)
     except FileNotFoundError:
         raise SwiftError("需要 Xcode 命令行工具：xcode-select --install") from None
-    if r.returncode or "warning:" in r.stderr:
+    if r.returncode:                                            # 有警告不算：换一版 Xcode，就可能多出几条
         fresh.unlink(missing_ok=True)
-        raise SwiftError(f"编译 {name} 失败：\n{r.stderr.strip()[-3000:]}")
+        if r.stderr.startswith("xcrun: error: "):               # 每台 Mac 都有 xcrun；没有装工具时，是它自己报错
+            raise SwiftError("需要 Xcode 命令行工具：运行 xcode-select --install。已经装了完整的 Xcode，就运行 sudo xcode-select -s /Applications/Xcode.app。\n"
+                             f"系统说：{r.stderr.strip()[:300]}")
+        more = "\n要装完整的 Xcode：只有命令行工具，编不了 SwiftUI 的界面。已经装了，就运行 sudo xcode-select -s /Applications/Xcode.app。" if re.search(r"\w+Macros\b", r.stderr) else ""
+        raise SwiftError(f"编译 {name} 失败：\n{r.stderr.strip()[-3000:]}{more}")
     fresh.replace(out)
     return out

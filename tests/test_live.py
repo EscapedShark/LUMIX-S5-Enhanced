@@ -1,14 +1,19 @@
 """实况照片：改标识时不动画面；做出来的一对文件由苹果自己的框架判定。"""
+import errno
 import io
+import os
+import random
 import shutil
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
-from tools import live
+from tools import cli, live
 
 CLIP = Path(__file__).parent / "golden/clip.mp4"
 ID = "11111111-2222-3333-4444-555555555555"
@@ -72,7 +77,37 @@ class Tag(unittest.TestCase):
 
     def test_what_is_not_a_photo_is_refused(self):
         for data in (b"", b"RIFF1234", picture()[:2], picture()[:30]):
-            self.assertRaises((live.LiveError, struct.error, IndexError), live.tag_photo, data, ID)
+            self.assertRaises(live.LiveError, live.tag_photo, data, ID)
+
+    def test_a_damaged_photo(self):
+        """断在哪里、坏了哪个字节都一样：要么照常做，要么说照片坏了，不能冒出别的错误。"""
+        def refused(data):
+            errors = 0
+            for work in (lambda: live.tag_photo(data, ID), lambda: live.motion_photo(data, b"video", 1)):
+                try:
+                    work()
+                except live.LiveError:
+                    errors += 1
+            return errors
+        rng = random.Random(1)
+        for order in "<>":
+            for note in (None, b"abc", b"P" * 100):          # 没有、放不下、放得下
+                photo = with_exif(order, note)
+                head = photo.index(b"\xff\xda") + 4         # 从这里往后是画面
+                for size in range(len(photo)):
+                    self.assertEqual(refused(photo[:size]), 2 if size < head else 0, size)
+                for _ in range(2000):
+                    bad = bytearray(photo)
+                    for _ in range(rng.choice((1, 1, 2, 5))):
+                        bad[rng.randrange(head)] = rng.randrange(256)
+                    refused(bytes(bad))
+
+    def test_an_offset_beyond_the_end_is_refused(self):
+        """厂家数据的位置写到了 Exif 外面：照着写会接错地方，做出一张坏照片。"""
+        photo = with_exif("<", b"P" * 100)
+        row = photo.index(struct.pack("<HHI", live.MAKER_NOTE, 7, 100)) + 8
+        for where in (len(photo), 0xFFFFFFFF, struct.unpack_from("<I", photo, row)[0] + 1):
+            self.assertRaisesRegex(live.LiveError, "Exif 坏了", live.tag_photo, photo[:row] + struct.pack("<I", where) + photo[row + 4:], ID)
 
     def test_android_motion_photo(self):
         """照片还能照常打开；最后若干字节正是视频，长度写在 XMP 里；原有的 XMP 不能留下两份。"""
@@ -88,6 +123,59 @@ class Tag(unittest.TestCase):
         self.assertEqual(pixels(both)[:-len(video)], pixels(before))
         self.assertEqual(Image.open(io.BytesIO(both)).size, (64, 48))
         self.assertLess(both.index(b"Exif\0\0"), both.index(live.XMP))
+
+
+class Several(unittest.TestCase):
+    """一次给几段视频：做不成的一段跳过，接着做后面的，最后说清楚哪些没做。"""
+    def setUp(self):
+        dir_ = tempfile.TemporaryDirectory()
+        self.addCleanup(dir_.cleanup)
+        self.folder, self.out = Path(dir_.name), Path(dir_.name) / "实况"
+        self.asked = []
+
+    def ask(self, *names, **broken):
+        """./s5 live 1.mp4 2.mp4 …。broken 里的几段做不成。返回（返回值，印出来的，报错）。"""
+        for name in names:
+            if name != "missing":
+                (self.folder / f"{name}.mp4").write_bytes(b"video")
+
+        def make(video, folder, *_):
+            self.asked.append(video.stem)
+            if video.stem in broken:
+                raise broken[video.stem]
+            return [f"{video.stem} 做好了"]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(live, "make", make), mock.patch.object(live, "helper"), redirect_stdout(out), redirect_stderr(err):
+            code = cli.cmd_live([*(str(self.folder / f"{name}.mp4") for name in names), "--to", str(self.out)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_rest_are_still_made(self):
+        code, out, err = self.ask("a", "b", "missing", "c", "d", a=live.LiveError("里已经有 a.JPG"), b=OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)),
+                                  c=live.LiveError("c.mp4：没有画面"))
+        self.assertEqual((code, self.asked), (1, ["a", "b", "c", "d"]))
+        self.assertIn("d 做好了\n\n在 ", out)
+        self.assertEqual(err, "\n有 4 段没有做：\n  a.mp4：里已经有 a.JPG\n  b.mp4：No space left on device\n  missing.mp4：没有找到这个文件\n  c.mp4：没有画面\n")
+
+    def test_all_or_none(self):
+        code, out, err = self.ask("a", "b")
+        self.assertEqual((code, err, out.count("做好了")), (0, "", 2))
+        code, out, _ = self.ask("a", "b", a=live.LiveError("坏"), b=live.LiveError("坏"))
+        self.assertEqual((code, out), (1, ""), "一段都没有做成，就不说在哪里")
+
+    def test_a_single_one_just_fails(self):
+        self.assertEqual(self.ask("a")[0], 0)
+        with self.assertRaisesRegex(live.LiveError, "^坏$"):
+            self.ask("a", a=live.LiveError("坏"))
+        with self.assertRaisesRegex(live.LiveError, "没有找到 .*missing.mp4"):
+            self.ask("missing")
+
+    def test_what_stops_them_all_is_said_once(self):
+        with mock.patch.object(live.swift, "program", side_effect=live.swift.SwiftError("编译 live 失败")), self.assertRaisesRegex(live.LiveError, "^编译 live 失败$"):
+            cli.cmd_live([str(CLIP), str(CLIP), "--to", str(self.out)])
+        self.out.rmdir(), self.out.write_bytes(b"")
+        with self.assertRaises(FileExistsError):
+            self.ask("a", "b")
+        self.assertEqual(self.asked, [])
 
 
 def delayed(mp4: bytes, seconds: float) -> bytes:
@@ -134,6 +222,17 @@ class Make(unittest.TestCase):
         self.assertIn("3.0 秒，静帧取自第 2.50 秒；已确认苹果认得", lines[0])
         self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["clip.JPG", "clip.MOV"])
         self.assertAlmostEqual(self.frame(self.out / "clip.JPG"), 75, delta=2)
+
+    def test_a_broken_clip_among_good_ones(self):
+        clips = [self.out.parent / f"{name}.mp4" for name in "abc"]
+        for clip in clips:
+            shutil.copy(CLIP, clip)
+        clips[1].write_bytes(b"not a video" * 100)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.cmd_live([*map(str, clips), "--to", str(self.out)]), 1)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["a.JPG", "a.MOV", "c.JPG", "c.MOV"])
+        self.assertRegex(err.getvalue(), r"^\n有 1 段没有做：\n  b.mp4：(?!b.mp4).+")
 
     def test_another_moment(self):
         live.make(CLIP, self.out, at=0.5)

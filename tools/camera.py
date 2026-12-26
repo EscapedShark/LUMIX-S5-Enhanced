@@ -22,6 +22,7 @@ from . import layout
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR, PRODUCT, EP_OUT, EP_IN = 0x04DA, 0x2370, 0x01, 0x82
 BLOCK, FRAME, TIMEOUT_MS = 1024, 1030, 1500
+MAGIC = 0x44355335                              # 诊断区的开头
 
 
 class CameraError(RuntimeError):
@@ -56,7 +57,7 @@ class Link:
             if self.usb:
                 break
         else:
-            raise CameraError("找不到 libusb-1.0")
+            raise CameraError("找不到 libusb。运行 brew install libusb 装上，再运行一次同样的命令")
         u, void, integer = self.usb, ctypes.c_void_p, ctypes.c_int
         u.libusb_open_device_with_vid_pid.argtypes, u.libusb_open_device_with_vid_pid.restype = [void, ctypes.c_uint16, ctypes.c_uint16], void
         u.libusb_claim_interface.argtypes = u.libusb_release_interface.argtypes = [void, integer]
@@ -77,7 +78,7 @@ class Link:
 
     def _check(self, code, what):
         if code < 0:
-            raise CameraError(f"{what}失败：{self.usb.libusb_error_name(code).decode()}")
+            raise CameraError(f"{what}失败（{self.usb.libusb_error_name(code).decode()}）。关掉别的连着相机的软件，拔下 USB 线，相机关机，重新进入服务模式，接上线再试")
         return code
 
     def _control(self, index):
@@ -122,9 +123,9 @@ ERRORS = {0: "无", 1: "没有找到或打不开程序文件", 2: "文件头不�
 
 IMAGING, VIEW_NOW, CROP, SOURCE = 0x090C9408, 0x08AABA3C, 0x08AB1694, 0x08C4F3D8     # 成像设置；正在用的取景；裁切；送去处理的尺寸
 MODE_TABLES, DRIVE_MODES, FRAME_RATES = 0x06FB0778, 0x06FB0820, 0x06FB0A12
-SIZES = {4: "1080p", 5: "4K", 6: "C4K", 8: "4K 变形宽银幕", 10: "5.9K", 11: "6K"}
+SIZES = {4: "1080p", 5: "4K", 6: "C4K", 8: "4K 变形宽银幕", 10: "5.9K", 11: "5.4K"}
 RATES = ("23.98", "24", "25", "29.97", "47.95", "48", "50", "59.94", "100", "119.88")
-AREAS = ("全画幅", "APS-C", "逐像素", "逐像素")
+AREAS = ("全画幅", "逐像素", "APS-C", "APS-C")                                 # 原厂菜单里的次序是 0、2、1；3 原厂当 2 用
 
 
 def view(read) -> str:
@@ -134,14 +135,15 @@ def view(read) -> str:
     if not at:
         return "取景：还没有"
     ident, = unpack("I", at)
-    (area,), (rate,), (size,) = (unpack("B", IMAGING + k) for k in (0xB3, 0x187, 0x18A))
-    text = f"取景：录像设为 {SIZES.get(size, f'尺寸 {size}')} {RATES[rate] if rate < len(RATES) else f'帧率 {rate} '}p、{AREAS[area] if area < 4 else f'区域 {area}'}；模式号 {ident:#x}"
+    (area,), (rate,), (size,), (aspect,) = (unpack(form, IMAGING + k) for form, k in (("B", 0xB3), ("B", 0x187), ("B", 0x18A), ("H", 0x188)))
+    name = "6K 3:2" if (size, aspect) == (10, 0x200) else SIZES.get(size, f"尺寸 {size}")              # 和 5.9K 是同一个编号，靠画面比例区分
+    text = f"取景：录像设为 {name} {RATES[rate] if rate < len(RATES) else f'帧率 {rate} '}p、{AREAS[area] if area < 4 else f'区域 {area}'}；模式号 {ident:#x}"
     if ident >> 28 in (1, 2, 4) and not ident >> 27 & 1 and ident >> 16 & 15 < 2:
         table, count = unpack("II", MODE_TABLES + 8 * (ident >> 16 & 15))
         if ident & 255 < count:
-            number, _, key, _, _ = unpack("5I", (table & 0x7FFFFFFF) + 20 * (ident & 255))
+            number, _, key, own, _ = unpack("5I", (table & 0x7FFFFFFF) + 20 * (ident & 255))
             (drive,), (fps,) = unpack("I", DRIVE_MODES + 4 * key), unpack("H", FRAME_RATES + 2 * key)
-            text += f"，表里第 {ident & 255} 行（编号 {number:#04x}），传感器驱动模式 {drive}，每秒 {fps / 100:g} 帧"
+            text += f"，表里第 {ident & 255} 行（编号 {number:#04x}），传感器驱动模式 {drive}，每秒 {own if fps == 0xFFFF else fps / 100:g} 帧"          # 0xFFFF：同一种读法有几种帧率，看行里写的
     crop, source = unpack("II", CROP), unpack("II", SOURCE)
     return text + f"；裁切 {crop[0]}×{crop[1]}，送去处理 {source[0]}×{source[1]}"
 
@@ -154,7 +156,10 @@ def focus_frames(read) -> list[tuple]:
 
     “估距”是相机自己估的，只有微动时才有：正数是该往远处走，负数往近处，没有答案时空着。人站着不动、画面清楚时，它该在 0 附近；
     “信估距”是我们核对以后信不信它；“第几区”是它看的那一块画面，人没动它却老在换，估距就会跟着跳。"""
-    at = {name: (offset, n) for name, offset, n, _ in diag_fields()}
+    fields = diag_fields()
+    if struct.unpack("<II", read(layout.DIAG_AT, 8)) != (MAGIC, fields[-1][1] + 4 * fields[-1][2]):
+        raise CameraError("相机上运行的不是这一版程序，没有逐帧对焦可存")
+    at = {name: (offset, n) for name, offset, n, _ in fields}
     (log, size), (counter, _) = at["focus_log"], at["focus_frames"]
     count, = struct.unpack("<I", read(layout.DIAG_AT + counter, 4))
     words, rows, out = struct.unpack(f"<{size}I", read(layout.DIAG_AT + log, 4 * size)), size // 4, []
@@ -167,13 +172,25 @@ def focus_frames(read) -> list[tuple]:
 
 def report(read) -> str:
     """read(地址, 字节数) 可以是真相机，也可以是测试里的相机模型。"""
-    magic, abi, loaded, probed, error, drive = struct.unpack("<II4B", read(layout.LOADER_TABLE, 12))
-    lines = [f"底座：接口版本 {abi}，程序{'已载入' if loaded else '没有载入'}（{'B' if drive else 'A'} 槽），错误：{ERRORS.get(error, hex(error))}"]
+    table = read(layout.LOADER_TABLE, 0x44)     # 见 base/loader/s5_mod_abi.h；最后一个字是锁，载入到一半停下，取电池以前就一直锁着，不会再来
+    magic, abi, loaded, probed, error, drive = struct.unpack_from("<II4B", table)
+    if abi == 0xFFFFFFFF:                       # 原厂固件里这一段是空的
+        return ("没有底座：相机还是原厂固件，不会载入 S5_MOD.BIN。还没有装过的，照 docs/first-install.md 从头做；"
+                "刚做过版本更新的，是更新没有成功，从第 2 步重来。")
+    if not loaded and any(table[0x40:]):        # 来不及记下错误；记着的错误，是更早一次的
+        return "程序没有载入：载入到一半停下了，多半是那时关了机。取出电池约 10 秒再装上，开机按一个键，等一两秒再关"
+    if not loaded and not error:                # 还没有轮到加载器
+        return "程序没有载入：取过电池以后，还没有插着卡按过键，第一次按键时才载入"
+    where = f"（卡槽 {2 if drive else 1}）" if loaded else ""         # 启动段都没有载入的话，两张卡都试过，加载器不记是哪一张
+    loaded = loaded and error < 0x81            # 加载器只管启动段；主程序没读好时它也记着“已载入”
+    lines = [f"底座：接口版本 {abi}，程序{'已载入' if loaded else '没有载入'}{where}，错误：{ERRORS.get(error, hex(error))}"]
     fields = diag_fields()
     size = fields[-1][1] + 4 * fields[-1][2]
     data = read(layout.DIAG_AT, size)
     head, bytes_, build = struct.unpack_from("<II24s", data)
-    if not loaded or head != 0x44355335:
+    if not loaded:
+        return lines[0]
+    if head != MAGIC:
         return "\n".join(lines + ["诊断区里没有内容：相机上运行的不是本项目的程序"])
     build = build.split(b"\0")[0].decode()
     try:
@@ -185,9 +202,11 @@ def report(read) -> str:
         return "\n".join(lines + [f"诊断区大小不同（相机 {bytes_}，本地 {size}），请切换到对应的源码版本再读"])
 
     lines.append(view(read))
-    keep = read(layout.KEEP_AT, 8 + len(catalog.SETTINGS))
+    keep = read(layout.KEEP_AT, 9 + len(catalog.SETTINGS))                      # firmware/core/settings.h 的 Keep
     _, _, unsaved, failed, later = struct.unpack_from("<I4B", keep)
-    state = [t for on, t in ((unsaved, "有改动还没写卡"), (failed, "上次写卡失败"), (later, "等录像停止后生效")) if on]
+    failed = {1: "程序所在的卡写不进", 2: "程序所在的卡上的 S5X.TXT 在电脑上改过，等用户选留哪一份", 4: "另一张卡上也有程序，设置却没有写进"}.get(failed)
+    spare = {1: "另一张卡上留了一份", 2: "另一张卡也没有写成"}.get(keep[-1])
+    state = [t for on, t in ((unsaved, "有改动还没写卡"), (failed, failed), (unsaved and failed and spare, spare), (later, "等录像停止后生效")) if on]
     lines += ["", "设置" + (f"（{'，'.join(state)}）" if state else "")]
     for i, s in enumerate(catalog.SETTINGS):
         v = keep[8 + i]
@@ -216,7 +235,7 @@ def report(read) -> str:
                 last = boot, at
             text = "".join(rows) or "无"
         elif name == "focus_lens":
-            text = f"{v[0]} 毫米，{v[1]:,} 到 {v[2]:,}，{v[3]}，{'没有报' if v[4] == 0xFFFF else v[4]}" if v[0] else "还没有"
+            text = f"{v[0] / 10:g} 毫米，{v[1]:,} 到 {v[2]:,}，{v[3]}，{'没有报' if v[4] == 0xFFFF else v[4]}" if v[0] else "还没有"
         elif name == "focus_log":
             rows = focus_frames(read)
             boxes = [r[1] for r in rows if r[1]]

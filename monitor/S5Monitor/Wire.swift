@@ -20,8 +20,9 @@ final class Wire: PTPPort, @unchecked Sendable {
     private let patience: (PTPCommand) -> Double
     private let second: Double              // 测试里调快
     private let note: @Sendable (String) -> Void
-    private var sent: UInt32 = 0            // 这两个只在主线程里用
+    private var sent: UInt32 = 0            // 这三个只在主线程里用
     private var dead = false
+    private var asked: Once?                // 最近发的那一条，等着它的回答
     private static let told = 14            // 头几条命令一来一回的样子都记下来：第一次接真相机时，只有靠它看出问题
     private static let step = 0.5           // 隔多久看一眼有没有回答，单位秒
 
@@ -37,6 +38,7 @@ final class Wire: PTPPort, @unchecked Sendable {
             DispatchQueue.main.async { [self] in
                 guard !dead else { answer.give(.failure(Problem.dead)); return }
                 sent &+= 1
+                asked = answer
                 let number = sent, note = note, second = second, began = Date()
                 put(command.block(number: number), data) { first, last, error in
                     let reply = Result { try PTPReply.read(command, first, last, error) }, took = Date().timeIntervalSince(began)
@@ -48,6 +50,12 @@ final class Wire: PTPPort, @unchecked Sendable {
                 watch(command, answer, Int((patience(command) / Self.step).rounded(.up)))
             }
         }
+    }
+
+    /// 线拔了，或者会话关了，不会再有回音：正在等的那条马上算没有成，不用等满。在主线程里用。
+    func cut() {
+        dead = true
+        asked?.give(.failure(Problem.dead))
     }
 
     /// 一小段一小段地等，数的是 App 醒着的时间：在后台睡过去的那段不算，不然一醒来就会以为相机不理人了。

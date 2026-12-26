@@ -41,7 +41,7 @@ class Choosing(unittest.TestCase):
     def test_full_frame_becomes_available(self):
         for quality in (0x9D, 0x809D, 0x8C, 0x808C):
             off, on = Screen({}, quality), Screen(UNLOCK, quality)
-            self.assertEqual((off.allowed, off.in_effect), ([APSC, PIXEL], [PIXEL, APSC, PIXEL]))
+            self.assertEqual((off.allowed, off.in_effect), ([APSC, PIXEL], [APSC, APSC, PIXEL]))
             self.assertEqual((on.allowed, on.in_effect), ([FULL, APSC, PIXEL], [FULL, APSC, PIXEL]))
 
     def test_a_smaller_lens_still_gets_a_choice(self):
@@ -83,22 +83,22 @@ class HandingOver(unittest.TestCase):
     ALL = ((UHD, P60), (UHD, P50), (UHD, P48), (C4K, P50))              # 我们的四种，界面那边的说法
 
     def test_never_left_without_a_reading(self):
-        """界面以为能用全画幅，实际却缺了东西：换成逐像素，那一行表里有。"""
+        """界面以为能用全画幅，实际却缺了东西：换成 APS-C，那一行表里有。"""
         for part in ("sizes", "wide_sensor", "full60"):
             c = camera(UNLOCK)
             break_one(c, GROUPS[part].items[0])
             for size, rate in self.ALL:
                 told = hand_over(c, size, rate, FULL)
-                self.assertEqual((told[0x187], told[0x18A], told[0xB3]), (rate, size, PIXEL))
-                self.assertNotEqual(Sensor(c, size, rate, PIXEL).mode, 0)
+                self.assertEqual((told[0x187], told[0x18A], told[0xB3]), (rate, size, APSC))
+                self.assertNotEqual(Sensor(c, size, rate, APSC).mode, 0)
 
     def test_slow_and_quick_motion_is_left_to_the_stock(self):
         """慢动作、快动作有自己的一套读法。交给成像的若还是全画幅，取景是原厂的，录制却按我们的尺寸。"""
         off, on = camera({}), camera(UNLOCK)
         for size, rate in self.ALL:
-            same = hand_over(off, size, rate, PIXEL, slow=1)
-            self.assertEqual(hand_over(on, size, rate, FULL, slow=1), same, "和选了逐像素一样")
-            self.assertEqual(hand_over(on, size, rate, PIXEL, slow=1), same)
+            same = hand_over(off, size, rate, APSC, slow=1)
+            self.assertEqual(hand_over(on, size, rate, FULL, slow=1), same, "和选了 APS-C 一样")
+            self.assertEqual(hand_over(on, size, rate, APSC, slow=1), same)
 
 
 class Reading(unittest.TestCase):
@@ -353,7 +353,7 @@ class Switching(unittest.TestCase):
             self.assertEqual([c.r32(MODES + 4), c.r32(MODES + ROOM + 4), Sensor(c, K59, f.rate).crop], [46, 27, f.crop], "相机还没换走，先留着")
             self.assertEqual(c.r32(SITES["video_full_frame"][0]), stock.u32(SITES["video_full_frame"][0]), "但马上不让选")
             use_view(c, MF_ASSIST)
-            imaging(c, f.size, f.rate, PIXEL)               # 原厂重新评估以后，设置和取景都换走了
+            imaging(c, f.size, f.rate, APSC)                # 原厂重新评估以后，设置和取景都换走了
             c.real.clear()
             c.raw(up=1)
             self.assertEqual(changed(c), set())
@@ -412,12 +412,12 @@ class Switching(unittest.TestCase):
 
     def test_the_stock_follows_all_the_way(self):
         """画质选着哪一种、区域选着 FULL，在我们的菜单里打开、换档、关掉：原厂跟着换过去、换回来，任何时候都有读法。"""
-        for quality, size, view, without in ((0x9D, K59, LARGE.view, (0xBE, FHD, FULL)), (0x8C, K59, FIFTY.view, (0x8C, C4K, PIXEL)),
-                                             (0x9B, UHD, 0x10000000 | 44, (0x9B, UHD, PIXEL)), (0x9C, UHD, 0x10010000 | 25, (0x9C, UHD, PIXEL))):
+        for quality, size, view, without in ((0x9D, K59, LARGE.view, (0xBE, FHD, FULL)), (0x8C, K59, FIFTY.view, (0x8C, C4K, APSC)),
+                                             (0x9B, UHD, 0x10000000 | 44, (0x9B, UHD, APSC)), (0x9C, UHD, 0x10010000 | 25, (0x9C, UHD, APSC))):
             with self.subTest(hex(quality)):
                 c = camera({})
                 f = Follower(c, quality)
-                self.assertEqual(f.now[:3], without, "没有我们的程序时，原厂自己换成 1080p（4K 48p 不在它的名单里），或者换成逐像素，不会黑屏")
+                self.assertEqual(f.now[:3], without, "没有我们的程序时，原厂自己换成 1080p（4K 48p 不在它的名单里），或者换成 APS-C，不会黑屏")
                 seen = []
                 for value in (1, 2, 0):
                     self.set(c, value)

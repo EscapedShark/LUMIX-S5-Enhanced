@@ -21,8 +21,8 @@ typedef struct {
 } Extra;
 
 /* 新增规格，按菜单里出现的顺序。5.4K 片门 0xEF / 0xF0 会让相机黑屏挂死，永远不能加进来。
- * 24.00p（0xEE、0xF2、0x9A、0xAB、0xAC、0xBB、0xD3、0xD4）也不能直接加：S5 没有它的传感器读法，会落到拍照取景的那一种，见 PLAN 第 7 节。
- * ALL-I（0x90、0x98、0xA3、0xA9、0xB5、0xB8、0xBC、0xCA、0xD0）查得到读法，可录过的唯一一段画面是花的，上机查清以前不加，见同一节。
+ * 24.00p（0xEE、0xF2、0x9A、0xAB、0xAC、0xBB、0xD3、0xD4）也不能直接加：S5 没有它的传感器读法，会落到拍照取景的那一种。
+ * ALL-I（0x90、0x98、0xA3、0xA9、0xB5、0xB8、0xBC、0xCA、0xD0）查得到读法，可录过的唯一一段画面是花的，上机查清以前不加。
  * 加回来时用 ALLOW_PAIR：旧版没有把它们的裁切版本放进菜单。 */
 static const Extra k_extras[] = {
     { S_VIDEO_UNLOCK, NTSC, PAIR, 0xED },       /* 6K 3:2 23.98p */
@@ -235,7 +235,7 @@ enum { FULL_4K_60 = 0x0F };
 enum { WIDE_59K = 0x28, KEY_48 = 0x27, KEY_50 = 0x35, WIDE_NTSC = NTSC_ALL - 1, WIDE_PAL = PAL_ALL - 1 };
 static const uint8_t k_wide_flags[33] = { [13] = 1 }; /* 和 5.9K 的标志一样。单独一份，凭指针就能认出是我们的取景 */
 static const SensorMode k_more_ntsc[NTSC_ALL - NTSC_STOCK] = {
-    { 0x62, 0x11, 0x22, 48, 0x08AABE9F }, { 0x92, 0x11, 0x42, 48, 0x08AABF65 }, /* 3K 片门 48p */
+    { 0x62, 0x11, 0x22, 48, 0x08AABE9F }, { 0x92, 0x11, 0x42, 48, 0x08AABF65 }, /* 4K 48p：APS-C、逐像素 */
     { 0x0E, 16, 73, 120, 0x08AABE1B }, { 0x5E, 16, 73, 120, 0x08AABEC0 }, { 0x8E, 16, 73, 120, 0x08AABF86 },
     { FULL_4K_60, 0x11, 0x2C, 60, 0x08AABDFA },
     { WIDE_59K, 0x11, KEY_48, 48, 0u }, /* 0：标志用 k_wide_flags */
@@ -292,7 +292,7 @@ static const Wide *wide_view(uint32_t view) {
 enum { SHAPE_3K_60, SHAPE_3K_50, SHAPE_WIDE_54K, SHAPE_WIDE_4K, SHAPE_WIDE_51K, SHAPES, AS_STOCK = SHAPES };
 
 /* 成像设置里用到的几项。SLOW_QUICK 非 0 为慢动作、快动作。画面比例占两个字节：5.9K 和 6K 3:2 的尺寸是同一个编号，靠它区分。 */
-enum { AREA = 0xB3, SLOW_QUICK = 0x143, RATE = 0x187, ASPECT = 0x188, SIZE = 0x18A, FULL = 0, PIXEL = 2, UHD = 5, C4K = 6, K59 = 10, P48 = 4, P50 = 6, P60 = 7, WIDE_16_9 = 0x300 };
+enum { AREA = 0xB3, SLOW_QUICK = 0x143, RATE = 0x187, ASPECT = 0x188, SIZE = 0x18A, FULL = 0, APSC = 2, UHD = 5, C4K = 6, K59 = 10, P48 = 4, P50 = 6, P60 = 7, WIDE_16_9 = 0x300 };
 
 /* 用户选的是原厂的画质，图像区域选全画幅，录成的就是我们的规格。原厂这几种画质用不了全画幅，所以不会和原厂的混淆。
  * like 是同样尺寸的 30/25/24p，全画幅能不能用照它的来；told 是交给成像的尺寸：21:9 的两种要它按 5.9K 对待，界面自己仍然当它是 4K、C4K。 */
@@ -479,7 +479,7 @@ uint32_t video_full_frame(uint32_t quality) {
 }
 
 /* 界面把整包设置交给成像时：21:9 的两种，告诉成像这是 5.9K。C4K 的画面是 17:9，也要一起改成 5.9K 的 16:9。
- * 界面以为能用全画幅、实际却缺了东西（例如某处改动刚被原厂冲掉）时，换成逐像素：成像查不到读法的话会黑屏。
+ * 界面以为能用全画幅、实际却缺了东西（例如某处改动刚被原厂冲掉）时，换成 APS-C：成像查不到读法的话会黑屏。
  * 慢动作、快动作也换：它们有自己的一套读法，对不上我们的尺寸。成像看的就是这一项，和界面的说法万一不一致，以它为准。 */
 uint32_t video_settings(uint8_t *imaging, const void *settings) {
     uint32_t r = stock_settings_out(imaging, settings);
@@ -487,7 +487,7 @@ uint32_t video_settings(uint8_t *imaging, const void *settings) {
     for (uint32_t i = 0; i < COUNT(k_formats); ++i) {
         const Format *f = &k_formats[i];
         if (imaging[SIZE] != f->size || imaging[RATE] != f->rate) continue;
-        if (!offered() || imaging[SLOW_QUICK]) imaging[AREA] = PIXEL;
+        if (!offered() || imaging[SLOW_QUICK]) imaging[AREA] = APSC;
         else if (f->told != f->size) imaging[SIZE] = f->told, imaging[ASPECT] = WIDE_16_9 & 0xFFu, imaging[ASPECT + 1] = WIDE_16_9 >> 8;
         break;
     }
@@ -528,7 +528,7 @@ uint32_t video_first_line(uint32_t shift, uint32_t on) {
 
 /* ---- 等效焦距 ---- */
 
-/* 写进文件的等效焦距要乘上裁掉了多少。原厂录像时只认得逐像素的几种，别的都当作整个宽度；我们的 21:9 取景照实际裁的算，
+/* 写进文件的等效焦距要乘上裁掉了多少。原厂录像时只认得 APS-C 的几种，别的都当作整个宽度；我们的 21:9 取景照实际裁的算，
  * 整个传感器宽 6000。3K 60p 和原厂的全画幅一样宽，不用管。 */
 uint32_t video_field_ratio(uint32_t kind) {
     enum { MOVIE = 2, FRAME = 3, WHOLE = 0x400, SENSOR = 6000 };

@@ -9,32 +9,26 @@
 static uint16_t peek16(uint32_t at) { return *(const volatile uint16_t *)(uintptr_t)at; }
 static uint32_t peek32(uint32_t at) { return peek16(at) | (uint32_t)peek16(at + 2u) << 16; }
 
-static void poke16(uint32_t at, uint16_t half) {
-    volatile uint16_t *to = (volatile uint16_t *)(uintptr_t)at;
-    *to = half;
-    cache_flush(to, 2u);
-    *(volatile uint16_t *)(uintptr_t)(at | UNCACHED) = half;
-    barrier(); /* 表的指针和长度分两次写，别的核心必须按顺序看到 */
-}
-
-/* 一条指令写完 4 个字节：关机时任务可能停在任意一条指令上，而这块内存留得到下次开机，不能留下半条 BL。
- * BL 只保证 2 字节对齐。没有对齐到 4 字节的，连同两边没变的内容一起用 strd 写；跨在两个 8 字节之间的
- * 没法一次写完，生成器不接受那种位置。 */
-static void store32(uint32_t at, uint32_t word) {
-    if (at & 2u) {
-        volatile uint16_t *to = (volatile uint16_t *)(uintptr_t)at;
-        uint32_t low = to[-1] | word << 16, high = word >> 16 | (uint32_t)to[2] << 16;
-        __asm__ volatile("strd %0, %1, [%2]" ::"r"(low), "r"(high), "r"(at - 2u) : "memory");
-    } else {
-        *(volatile uint32_t *)(uintptr_t)at = word;
-    }
-}
-
-void poke32(uint32_t at, uint32_t word) {
+/* 写对齐的 8 个字节，一条指令写完：关机时任务可能停在任意一条指令上，而这块内存留得到下次开机，不能留下半条 BL、半段改动。 */
+static void poke64(uint32_t at, uint32_t low, uint32_t high) {
     uint32_t state = interrupts_off(); /* 两个别名之间不要被打断 */
-    store32(at, word);
+    __asm__ volatile("strd %0, %1, [%2]" ::"r"(low), "r"(high), "r"(at) : "memory");
+    cache_flush((const volatile void *)(uintptr_t)at, 8u);
+    __asm__ volatile("strd %0, %1, [%2]" ::"r"(low), "r"(high), "r"(at | UNCACHED) : "memory");
+    barrier(); /* 表的指针和长度分两次写，别的核心必须按顺序看到 */
+    interrupts_restore(state);
+}
+
+/* BL 只保证 2 字节对齐。没有对齐到 4 字节的，连同两边没变的内容一起写；跨在两个 8 字节之间的没法一次写完，生成器不接受。 */
+void poke32(uint32_t at, uint32_t word) {
+    if (at & 2u) {
+        poke64(at - 2u, peek16(at - 2u) | word << 16, word >> 16 | (uint32_t)peek16(at + 4u) << 16);
+        return;
+    }
+    uint32_t state = interrupts_off();
+    *(volatile uint32_t *)(uintptr_t)at = word;
     cache_flush((const volatile void *)(uintptr_t)at, 4u);
-    store32(at | UNCACHED, word);
+    *(volatile uint32_t *)(uintptr_t)(at | UNCACHED) = word;
     barrier();
     interrupts_restore(state);
 }
@@ -97,10 +91,29 @@ static uint32_t set_link(const Link *l, uint32_t word) {
     return 1u;
 }
 
-static uint32_t set_patch(const Patch *p, uint16_t half) {
-    if (peek16(p->at) == half) return 0u;
-    poke16(p->at, half);
-    return 1u;
+/* 装从前往后，撤从后往前。挨着的几处同在一个对齐的 8 字节里，就合起来一次写完，算一处：它们多半是同一段代码，别的核心可能
+ * 正好走到，关机也可能停在这里，不能有半新半旧的时候。跨到下一块的只能另写一次，中间那一刻为什么无害，写在目录里。
+ * 装和撤各展开一份：取景的那组是关着中断换的，能省就省。 */
+static inline __attribute__((always_inline)) uint32_t set_patches(const Group *g, bool on) {
+    uint32_t n = 0;
+    const Patch *p = on ? g->patch : g->patch + g->patches - 1;
+    for (uint32_t left = g->patches; left;) {
+        uint32_t block = p->at / 8u, at = block * 8u;
+        const volatile uint32_t *was = (const volatile uint32_t *)(uintptr_t)at;
+        uint32_t low = was[0], high = was[1];
+        union { uint32_t word[2]; uint16_t half[4]; } now = { { low, high } };
+        for (; left && p->at / 8u == block; --left, p += on ? 1 : -1) now.half[p->at % 8u / 2u] = on ? p->value : p->stock;
+        if (now.word[0] == low) {
+            if (now.word[1] == high) continue;
+            poke32(at + 4u, now.word[1]);
+        } else if (now.word[1] == high) {
+            poke32(at, now.word[0]);
+        } else {
+            poke64(at, now.word[0], now.word[1]);
+        }
+        ++n;
+    }
+    return n;
 }
 
 /* 装的时候先换指针再改长度，撤的时候反过来：中间任何时刻都不会按新长度读旧表。 */
@@ -108,9 +121,9 @@ static uint32_t group_write(const Group *g, bool on) {
     uint32_t n = 0;
     if (on) {
         for (uint32_t i = 0; i < g->links; ++i) n += set_link(&g->link[i], link_value(&g->link[i]));
-        for (uint32_t i = 0; i < g->patches; ++i) n += set_patch(&g->patch[i], g->patch[i].value);
+        n += set_patches(g, true);
     } else {
-        for (uint32_t i = g->patches; i--;) n += set_patch(&g->patch[i], g->patch[i].stock);
+        n += set_patches(g, false);
         for (uint32_t i = g->links; i--;) n += set_link(&g->link[i], g->link[i].stock);
     }
     return n;

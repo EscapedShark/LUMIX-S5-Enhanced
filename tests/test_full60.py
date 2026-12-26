@@ -6,8 +6,7 @@ import struct
 import unittest
 
 import catalog
-from catalog.model import Half, Word
-from tests.camera import SCRATCH, STACK, VAR
+from catalog.model import Half
 from tests.helpers import INDEX, SETTINGS_AT, camera, changed
 from tests.video import (APSC, BLOCKS, FHD, FULL, GROUPS, K59, MODES, OUT, P25, P30, P48, P50, P60, PARTS, PIXEL, ROOM, SITES, UHD, UNLOCK as ON,
                          Recorder, Screen, Sensor, break_one, imaging, use_view, words)
@@ -20,9 +19,9 @@ STOCK_ROW, SLOW = 0x10000000 | 38, 0x18000000 | 44      # 原厂的最后一行�
 
 class Choosing(unittest.TestCase):
     def test_full_frame_becomes_available(self):
-        for quality in (0x9B, 0x9C, 0x809B, 0x809C):                    # 4K 10bit 60p、50p；最高位是同一规格的 APS-C 版
+        for quality in (0x9B, 0x9C, 0x809B, 0x809C):                    # 4K 10bit 60p、50p；最高位是同一规格的 PIXEL/PIXEL 版
             off, on = Screen({}, quality), Screen(ON, quality)
-            self.assertEqual((off.allowed, off.in_effect), ([APSC, PIXEL], [PIXEL, APSC, PIXEL]), "原厂选了全画幅也会换成逐像素")
+            self.assertEqual((off.allowed, off.in_effect), ([APSC, PIXEL], [APSC, APSC, PIXEL]), "原厂选了全画幅也会换成 APS-C")
             self.assertEqual((on.allowed, on.in_effect), ([FULL, APSC, PIXEL], [FULL, APSC, PIXEL]))
 
     def test_other_qualities_are_as_before(self):
@@ -47,7 +46,7 @@ class Choosing(unittest.TestCase):
                 for quality in (0x9B, 0x9C, 0x9D, 0x8C):
                     with self.subTest(part, at=hex(it.at), quality=hex(quality)):
                         s = Screen(c, quality)
-                        self.assertEqual((s.allowed, s.in_effect), ([APSC, PIXEL], [PIXEL, APSC, PIXEL]))
+                        self.assertEqual((s.allowed, s.in_effect), ([APSC, PIXEL], [APSC, APSC, PIXEL]))
 
 
 class Reading(unittest.TestCase):
@@ -61,7 +60,7 @@ class Reading(unittest.TestCase):
                 self.assertEqual(s.drive[0], 18)
                 self.assertEqual(s.equivalent(), half.equivalent(), "等效焦距也和 30p 一样")
                 self.assertTrue(all(half.crop[k] * 0.98 < s.crop[k] <= half.crop[k] for k in (0, 1)), "没有超出原厂的裁切，也几乎一样宽")
-                self.assertEqual(Sensor(ON, UHD, rate, PIXEL).equivalent(), Sensor({}, UHD, rate, PIXEL).equivalent(), "逐像素仍按中间 3984 宽算")
+                self.assertEqual(Sensor(ON, UHD, rate, APSC).equivalent(), Sensor({}, UHD, rate, APSC).equivalent(), "APS-C 仍按中间 3984 宽算")
 
     def test_without_it_the_stock_finds_nothing(self):
         """原厂认得这个编号，只是表里没有：所以没备好之前绝不能放行。"""

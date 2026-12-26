@@ -12,25 +12,17 @@ GROUPS = (
     Group("rec_unlimited", "录制时长上限的计算结果改为 0，即不限时", (
         Half(0x068261B6, 0x4628, 0x2000, "mov r0,r5 -> movs r0,#0"),
     )),
-    Group("hdmi_live", "录像开始时不再切断 HDMI", (
-        Half(0x066ACC9C, 0xD1E7, 0xBF00, "bne -> nop"),
-        Half(0x0664425C, 0xD17B, 0xBF00, "bne -> nop"),
+    # 别的规格原厂走不到这两处。两处各管各的，只改好一处也无害。
+    Group("hdmi_live", "录 6K 3:2、5.9K 时不切断 HDMI", (
+        Half(0x066ACC9C, 0xD1E7, 0xBF00, "开录时照样输出：bne -> nop"),
+        Half(0x0664425C, 0xD17B, 0xBF00, "录像中才插上线，也照常处理：bne -> nop"),
     )),
     Group("nr3d_off", "跳过 3D 时域降噪", (
         Half(0x06514FBC, 0xD006, 0xE006, "beq -> b"),
     )),
-    Group("cinema", "V-Log 的锐化与 2D 降噪归零", (
-        Half(0x0652DA84, 0x201D, 0x200B),
-        Half(0x067CD284, 0x201E, 0x200B),
-        Half(0x065256B4, 0x4879, 0x2301),
-        Half(0x065256B6, 0xF24D, 0xE7F9),
-        Half(0x065256B8, 0x433C, 0xBF00),
-        Half(0x067C936A, 0x488B, 0x2001),
-        Half(0x067C936C, 0xF64D, 0xE0B5),
-        Half(0x067C936E, 0x734E, 0xBF00),
-        Half(0x06524AA8, 0x4891, 0x2001),
-        Half(0x06524AAA, 0xF64E, 0xE006),
-        Half(0x06524AAC, 0x61F4, 0xBF00),
+    # 原厂按滑杆在第几档，从跳转表跳到一句取强度的代码。只动 V-Log 用的那张表的最低一档；锐化在这一档原厂就是 0，不用改。
+    Group("cinema", "V-Log 的 2D 降噪归零", (
+        Half(0x065255F2, 0x6561, 0x651C, "最低一档：0x065256B4（取到 32/128）-> 0x0652562A（取到 0/128）"),
     )),
     Group("hevc_rate", "200M 的 HEVC 录像降码率。编码照换算以后的数录；平常录像时，剩余时间照文件格式名义上的数算，所以也要改", (
         Insert(0x06547C02, 0x1278F8D5, "video_rate"),           # ldr.w r1,[r5,#0x278]：取百分比，平时是 100
@@ -64,7 +56,7 @@ GROUPS = (
     Group("full60", "4K 60/50p 用全画幅时，裁切 5888×3328", (
         Half(0x0653D644, 0xF640, 0xF241, "48 帧以上取的宽：movw r1,#3984 -> #5888"),
         Half(0x0653D646, 0x7190, 0x7100),
-        Half(0x0653D64A, 0x00C0, 0x5000, "高：movw r0,#2240 -> #3328"),
+        Half(0x0653D64A, 0x00C0, 0x5000, "高：movw r0,#2240 -> #3328。要另写一次；只有 4K 全画幅 48 帧以上走到这里，这时还没放行"),
     )),
     Group("wide_sensor", "21:9 48p 和 50p 的传感器读法。空着的读法编号 0x27、0x35 填成 11 号驱动模式；5.9K 的 47.95 帧改用空着的 0x28 行，50 帧本来就是", (
         Half(0x06FB08BC, 0xFFFF, 0x000B, "0x27：驱动模式，全宽，2460 行，逐像素"),
@@ -90,18 +82,21 @@ GROUPS = (
         Call(0x067A2EBC, 0x0659A098, "video_field_ratio"),
     )),
     # ---- 放行 ----
+    # 查得不对，用户选的规格会被换成 1080p，所以写到一半时也要答对。原厂都是 2 字节的指令，我们也只用 2 字节的：
+    # 别的核心正好停在中间，回来也不会从半条指令开始。r1 在这里没有别的用处。
+    # NTSC 的四处一次写完，后面原厂的 beq 0x066B78AA 照用。PAL 的跨在两个 8 字节之间，先写后一半：那一刻 25、50、100p 都已经放行，
+    # 只是别的帧率也放行了，由后面的名单拦下。
     Group("fps_ntsc", "NTSC 帧率检查放行 48 / 120p（24.00p 也放行了，但名单里没有这种规格）", (
-        Half(0x066B7898, 0xB138, 0xF240, "movw r1,#0x2BB：允许 {0,1,3,4,5,7,9}"),
-        Half(0x066B789A, 0x2803, 0x21BB),
+        Half(0x066B7898, 0xB138, 0x21EE, "movs r1,#0xEE"),
+        Half(0x066B789A, 0x2803, 0x4349, "muls r1,r1：0xDD44，不放行的那几位是 1。允许 {0,1,3,4,5,7,9}"),
         Half(0x066B789C, 0xD005, 0x40C1, "lsrs r1,r0"),
         Half(0x066B789E, 0x2807, 0x07C9, "lsls r1,r1,#31"),
-        Half(0x066B78A0, 0xD003, 0xD403, "bmi 0x066B78AA"),
     )),
     Group("fps_pal", "PAL 帧率检查放行 100p", (
-        Half(0x066B78B4, 0x2802, 0xB110, "cbz r0,0x066B78BC"),
-        Half(0x066B78B6, 0xD0F8, 0x21A2, "movs r1,#0xA2：允许 {2,6,8}"),
-        Half(0x066B78B8, 0x2806, 0x40C1, "lsrs r1,r0"),
+        Half(0x066B78B8, 0x2806, 0xB100, "cbz r0,0x066B78BC"),
         Half(0x066B78BA, 0xD0F6, 0xD2F6, "bhs 0x066B78AA"),
+        Half(0x066B78B4, 0x2802, 0x21A2, "movs r1,#0xA2：允许 {2,6,8}"),
+        Half(0x066B78B6, 0xD0F8, 0x40C1, "lsrs r1,r0"),
     )),
     Group("class_hfr", "1080p 120/100p（可录音）归入 MOV", (_class(0xC6), _class(0xC7))),
     Group("class_48p", "4K 47.95p 归入 MOV", (_class(0x9D),)),
@@ -122,44 +117,44 @@ GROUPS = (
 
 PAGE = Page(T("录像", "Video"), (
     Setting("video.unlock", T("解锁录像格式", "Unlock formats"), (
-        T("“录制质量”里多出 6K 3:2、5.9K、C4K 60/50p、4K 48p、1080p 120/100p。只有 MOV 有，请用快卡。",
-          "Adds 6K 3:2, 5.9K, C4K 60/50p, 4K 48p and 1080p 120/100p to Rec Quality. MOV only. Use a fast card."),
-        T("“视频图像区域”选 FULL 时，10bit 的 4K 60/50p 录成 2944×1664，4K 48p 录成 5376×2240，都是整个画幅的宽度；C4K 50p 录正中间的 5120×2272。",
-          "With Image Area of Video FULL, 10-bit 4K 60/50p (2944×1664) and 4K 48p (5376×2240) use the whole width. C4K 50p uses the middle 5120×2272."),
-        T("屏幕上仍写 4K、C4K。60p、48p 要把系统频率设成 59.94Hz，50p 要 50.00Hz。“48p 4K”那一档，48p 录成 3840×1600。",
-          "The screen still says 4K or C4K. 60p and 48p need System Frequency 59.94Hz, 50p needs 50.00Hz. “48p 4K” saves 48p as 3840×1600.")),
+        T("“录制质量”里多出 6K 3:2、5.9K、10bit 的 C4K 60/50p、4K 48p、1080p 120/100p。只有 MOV 有，请用快卡。",
+          "Adds 6K 3:2, 5.9K, 10-bit C4K 60/50p, 4K 48p and 1080p 120/100p to Rec Quality (MOV). Use a fast card."),
+        T("“视频图像区域”选 FULL 时，10bit 的 4K 60/50p 录成 2944×1664，4K 48p 录成 5376×2240，C4K 50p 录正中间的 5120×2272。要普通的 4K、C4K 就选 APS-C。",
+          "With Image Area of Video FULL, 10-bit 4K 60/50p is 2944×1664, 4K 48p 5376×2240, C4K 50p the middle 5120×2272. For plain 4K or C4K, use APS-C."),
+        T("系统频率：25p、50p、100p 要 50.00Hz，别的都要 59.94Hz。屏幕上仍写 4K、C4K，48p 录之前按 16:9 显示。“48p 4K”那一档，48p 录成 3840×1600。",
+          "System Frequency 50.00Hz: 25p, 50p, 100p. 59.94Hz: the rest. Names stay 4K and C4K. 48p shows 16:9 until you record; “48p 4K” saves 3840×1600.")),
         values=(OFF, ON, T("开·48p 4K", "On, 48p 4K")),
         needs={ANY: ("lists", "class_hfr", "class_48p", "modes_ntsc", "modes_pal", "fps_ntsc", "fps_pal", "sizes", "full60", "wide_sensor", "wide", "full_pick")},
         old=Old(0x0A, 0, 1)),
     Setting("video.unlimited", T("解除录制限时", "No recording limit"), (
         T("取消单段录像约 30 分钟的时长限制。",
           "Removes the limit of about 30 minutes per clip."),
-        T("关：原厂限时。开：一直录到存满、没电或手动停止。",
-          "Off: factory limit. On: records until the card is full, the battery is empty or you stop."),
+        T("关：原厂限时。开：录到存满、没电、过热或手动停止。",
+          "Off: factory limit. On: records until the card is full, the battery is empty, the camera overheats or you stop."),
         T("长时间录制请留意机身温度和电量。",
           "On long takes, keep an eye on temperature and battery.")),
         needs={ANY: ("rec_unlimited",)}, old=Old(0x0A, 4, 1)),
     Setting("video.hevc_rate", T("HEVC 码率", "HEVC bit rate"), (
-        T("让 200M 的 HEVC 规格录得更小：6K、5.9K，还有 48 帧以上的 4K。别的规格不变。",
-          "Smaller files from the 200M HEVC modes: 6K, 5.9K, and 4K at 48p or more. Other modes do not change."),
+        T("让 200M 的 HEVC 规格录得更小：6K、5.9K，还有 48 帧以上的 4K、C4K。别的规格不变。",
+          "Smaller files from the 200M HEVC modes: 6K, 5.9K, and 4K or C4K at 48p or more. Other modes do not change."),
         T("一分钟约占：200M（原厂）1.45GB，150M 1.1GB，100M 0.73GB。",
           "One minute takes about 1.45GB at 200M (factory), 1.1GB at 150M, 0.73GB at 100M."),
         T("水面、树叶这类又细又动的画面，码率低了容易糊，先用 150M。",
           "Water, leaves and other busy movement get soft first, so start with 150M.")),
         values=("200M", "150M", "100M"), needs={ANY: ("hevc_rate",)}),
     Setting("video.hdmi", T("HDMI 录制不断流", "Keep HDMI on"), (
-        T("开始录像时保持 HDMI 输出，不再黑屏重连。",
-          "Keeps the HDMI output running when recording starts, without a black screen."),
-        T("关：原厂行为。开：录像时画面不中断。",
-          "Off: factory behavior. On: the picture is never interrupted."),
-        T("接外部监视器或采集卡时使用。",
-          "For external monitors and capture cards.")),
+        T("用 6K 3:2、5.9K 录像时，HDMI 不再断开。",
+          "HDMI stays on while you record in 6K 3:2 or 5.9K."),
+        T("模式拨盘在创意视频时，从头到尾都不断。别的规格原厂本来就不断，开不开都一样。",
+          "With the mode dial at Creative Video there is no break at all. In other formats HDMI stays on anyway."),
+        T("从拍照档开始录，输出格式会切换一次，之后也不断。",
+          "If you start recording from a photo mode, the output format switches once, then HDMI stays on.")),
         needs={ANY: ("hdmi_live",)}, old=Old(0x12, 0, 3, {2: 1})),
     Setting("video.cinema", T("V-Log 零锐化零降噪", "V-Log unprocessed"), (
-        T("录像不做机内锐化和降噪，保留传感器原始质感。",
-          "Records without in-camera sharpening or noise reduction, keeping the sensor's own texture."),
-        T("关：原厂处理。开：锐化与降噪归零，同时关闭 3D 降噪。",
-          "Off: factory processing. On: sharpening and noise reduction at zero, 3D NR off too."),
+        T("用 V-Log 时不做机内锐化和降噪，保留传感器原始质感。3D 降噪也会关闭，别的格调同样如此。",
+          "V-Log without in-camera sharpening or noise reduction, keeping the sensor's own texture. 3D NR goes off too, in every photo style."),
+        T("V-Log 的清晰度、降噪滑杆要留在最低的 0，调高以后按原厂处理。",
+          "Leave V-Log's Sharpness and Noise Reduction at 0, the lowest. Above that, the camera processes as usual."),
         T("适合后期调色。直出视频建议保持关闭。",
           "Made for color grading. Leave it off for footage you use as it is.")),
         needs={ANY: ("cinema", "nr3d_off")}, old=Old(0x14, 0, 1)),

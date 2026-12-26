@@ -7,7 +7,7 @@
 清晰度随离焦怎样下降、估距有多准、人脸框抖多少、晚多少，都是假设，不是实测。所以这里只能说明“按这样的假设，跟得上、
 不添乱”，不能当成实机的效果。实机上录一段，用 ./s5 cam 对焦.csv 取出逐帧记录，才能核对这些假设。
 
-python -m tests.focus 把 SCENES 里的每个场景都录六遍，打印原厂和我们各有多少时间是清楚的：PLAN 里的那张表。"""
+python -m tests.focus 把 SCENES 里的每个场景都录六遍，打印原厂和我们各有多少时间是清楚的。"""
 import ctypes
 import math
 import random
@@ -27,8 +27,9 @@ ON_FRAME, ON_LOCK, ON_WOBBLE = 0x06605F48, 0x06606A18, 0x066114D2           # �
 FAR, INFINITY, NEAREST, NEAR = 1000, 1050, 3950, 4000   # 镜头行程：远端、无穷远、最近、近端
 GO, MOVE, WOBBLE, STEP = 28, 29, 30, 31                 # 给镜头的命令
 WINDOWS = 74                                            # 清晰度硬件的窗口数
-BLUR = 65, 100                                          # 离焦多少微米时，两种滤镜各剩一半
-DEPTH, DEPTH_KIND, DEPTH_NEWEST, DEPTH_ASKED = 0x08C7A6E8, 0x08C8D634, 0x08AA04B0, 0x08AA04B1       # 估距的答案，轮流放在 7 个地方；是谁问的；最新的、最后问的是第几个
+USABLE = 0x090C6311                                     # 上一格画面能用。不微动、一步一步地走时，原厂等它是 1 才走
+BLUR = 65, 100                                          # f/2.8 时离焦多少微米，两种滤镜各剩一半
+DEPTH, DEPTH_WHO, DEPTH_NEWEST, DEPTH_ASKED = 0x08C7A6E8, 0x08C8D634, 0x08AA04B0, 0x08AA04B1       # 估距的答案，轮流放在 7 个地方；是谁问的；最新的、最后问的是第几个
 DEPTH_SIZE, DEPTH_STEP, DEPTH_ERROR = 2773 * 4, 60, 0.35                                            # 一份答案多少字节；它的一格是多少微米；误差多少格
 
 
@@ -53,17 +54,19 @@ def path(*points):
 
 
 class Shot:
-    """一台录像中的相机和它面前的人。metres(秒) 是人的距离；box(秒) 是框比按距离算出来的大几倍；detail(秒) 是脸上的细节剩几成；
+    """一台录像中的相机和它面前的人。metres(秒) 是人的距离；box(秒) 是框比按距离算出来的大几倍；detail(秒) 是脸上的细节剩几成，talk 是说话、眨眼又让它来回变多少；
     face(秒) 是认不认得出脸；nearest 是镜头最近能到哪里；infinity 是它报的无穷远错了多少；breath 是对焦从无穷远到最近，视角变几成；
-    blur 是离焦多少时两种滤镜各剩一半，floor 是糊透以后清晰度还剩几成（噪点也算细节）；depth 是估距准不准，见 estimate，None 是从来没有答案；step 是镜头报的一帧最多走多少格；video 为假时不是录像的连续对焦；
+    blur 是 f/2.8 时离焦多少，两种滤镜各剩一半，别的光圈按比例；floor 是糊透以后清晰度还剩几成（噪点也算细节）；depth 是估距准不准，见 estimate，None 是从来没有答案；step 是镜头报的一帧最多走多少格；video 为假时不是录像的连续对焦；
+    kind 是镜头种类：5 会微动（松下自家的），4 只能一步一步地走（适马一类）；
     prepare(相机) 在开始之前再改几处内存。"""
 
     def __init__(self, values, metres, *, box=lambda t: 1.0, detail=lambda t: 1.0, face=lambda t: True, fps=24, focal=50, f_number=2.8, nearest=NEAREST,
-                 infinity=0, breath=0.0, blur=BLUR, floor=0.0, depth=estimate, step=0xFFFF, video=None, jitter=0.015, late=0.1, seed=1, recording=True, prepare=lambda c: None):
+                 infinity=0, breath=0.0, blur=BLUR, floor=0.0, talk=0.2, depth=estimate, step=0xFFFF, video=None, jitter=0.015, late=0.1, seed=1, recording=True, kind=5, prepare=lambda c: None):
         self.c = c = camera(values)
         self.metres, self.wrong, self.detail, self.face, self.fps, self.jitter, self.late = metres, box, detail, face, fps, jitter, late
         self.random, self.phase, self.focal, self.optics, self.sharp_at = random.Random(seed), seed * 2.4, focal, focal, 30 * f_number   # 弥散圆 0.03 毫米以内算清楚
-        self.nearest, self.near, self.breath, self.blur, self.floor, self.depth, self.asked = nearest, nearest + NEAR - NEAREST, breath, blur, floor, depth, []
+        self.nearest, self.near, self.breath, self.floor, self.talk, self.depth, self.asked = nearest, nearest + NEAR - NEAREST, breath, floor, talk, depth, []
+        self.blur = [half * f_number / 2.8 for half in blur]        # 离焦一样多，光圈越大糊得越厉害
         self.uc = u = Uc(UC_ARCH_ARM, UC_MODE_THUMB)    # 和 c 共用内存，但没有它那些逐条指令的钩子，快得多
         u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A15)
         for at, mm in ((IMG, c.img), (RAM, c.ram)):
@@ -77,7 +80,7 @@ class Shot:
         c.write(0x08A67000, stock.image()[0x070879B8 - stock.BASE:][:0x54FA4])              # 原厂开机时填好的初值
 
         for at, value in {
-            0x0665AD9C: round(f_number * 11.88), 0x066569C2: lambda: self.focal, 0x0649F82C: fps,           # 光圈、焦距、每秒帧数
+            0x0665AD9C: round(f_number * 11.88), 0x066569C2: lambda: self.focal * 10, 0x0649F82C: fps,      # 光圈、焦距（0.1 毫米）、每秒帧数
             LENS_STEP: step, 0x0665AF98: 60000, 0x066C19FC: self._now, 0x06626804: self._now,                # 镜头最快每秒走多少；现在几毫秒
             0x0665C8D6: lambda: self.moving, 0x066598A4: lambda: self.moving,
             0x0665CA3A: lambda: self.lens <= FAR, 0x0665C9EE: lambda: self.lens >= self.near,
@@ -85,8 +88,9 @@ class Shot:
             0x06531A86: self._window,
             0x065FDAAC: self._moment,
             0x0659C8A2: self._ask_depth if depth else 0,
+            0x066544FE: 0,                                                                                  # 镜头说自己对着几毫米远，0 是不报。从头找时先往哪边，原厂看它够不够焦距的若干倍
             **dict.fromkeys((0x0649F60C, 0x0649F564, 0x066598E8, 0x0665000C, 0x06662128, 0x0665CCC8, 0x0665CD7A, 0x0665CE0C, 0x0665CDF2, 0x065D133A,
-                             0x065D12AC, 0x0661E874, 0x066130B6, 0x06624316, 0x06500B76, 0x06654526, 0x066544FE), 0),
+                             0x065D12AC, 0x0661E874, 0x066130B6, 0x06624316, 0x06500B76, 0x06654526), 0),
         }.items():
             self._answer(at, value)
         if video is not None:
@@ -102,13 +106,16 @@ class Shot:
         c.w32(0x090C7B5C, 0x090C7ACC)
         for at, v in ((0x090C61DE, 1), (0x090C946F, 5), (0x090C94AE, 1), (0x090C633D, 1), (0x090C94B5, 1), (0x090C9472, 1), (0x090C9454, 8),      # 录像、连续对焦
                       (0x090C95E2, 5), (0x090C95E3, 3),                                     # 录像的对焦速度、灵敏度都在正中
-                      (0x090C6130, 5), (0x090C6133, 255), (0x090C61C8, 1), (0x090C61C9, 0), # 镜头的种类和单位
+                      (0x090C6130, kind), (0x090C6133, 255), (0x090C61C8, 1), (0x090C61C9, 0),              # 镜头的种类和单位
+                      (USABLE, kind != 5),                                                  # 画面拍成一整格就是 1，拍照档位待机时读到的也是 1。种类 5 微动时不看它，没有填；它不微动时（每秒超过 60 帧，快门比一帧还慢），原厂就只看不动
                       (0x090C5EB0, bool(depth)), (0x08AB18AB, 0), (DEPTH_ASKED, 0), (DEPTH_NEWEST, 0),          # 估距可以用
                       (VAR["recording"], recording)):
             c.w8(at, v)
         for at, v in ((0x090C62E0, 5), (0x08AA9558, 1), (0x090C68F8, 13), (0x090C68AC, 13)):
             c.w32(at, v)
-        for at, v in ((0x090C61C4, 0), (0x08B26394, 768), (0x08B26396, 768), (0x08B26398, 768), (0x090C66C6, 768), (0x08B263A2, 1)):
+        av = round(2 * math.log2(f_number) * 256)       # 光圈，APEX 值乘 256。微动多宽、中心一次移多少，原厂都照“现在的比最大的”放大；这里总是开到最大
+        for at, v in ((0x090C61C4, 0), (0x090C66C6, av), (0x090C637A, av),                      # 镜头最大的；现在的，原厂每帧都从这里抄走（0x06606014），填在它抄到的地方没有用
+                      (0x08B261F4, focal), (0x08B263A2, 1)):                                    # 开始对焦时的焦距：和现在的不一样，原厂就当作在变焦
             c.w16(at, v)
         c.write(0x0A092440, struct.pack("<12H", FAR, INFINITY + infinity, *[0] * 8, self.nearest, self.near))
         prepare(c)
@@ -125,8 +132,8 @@ class Shot:
     def _now(self): return self.ms
 
     def _window(self, _, a, b, c):
-        for at in (a, b, c):
-            self.c.write(at, struct.pack("<4I", 0, 0, 3008, 1692))      # 画面有多大，用清晰度硬件的单位
+        for at in (a, b, c):            # 都在原厂的栈上，栈不和 self.c 共用
+            self.uc.mem_write(at, struct.pack("<4I", 0, 0, 3008, 1692))      # 画面有多大，用清晰度硬件的单位
 
     def _moment(self):
         self.c.w8(0x08B30EC6, 2)        # 这一格画面是在一帧的哪一段曝光的，四段里的第几段。真机上由传感器的时序算出来
@@ -134,15 +141,16 @@ class Shot:
 
     def _ask_depth(self):
         """原厂要一份估距。答案下一帧才有：记下现在这格画面是在哪里拍的、那时该在哪里。"""
-        c, asked_from = self.c, self.uc.reg_read(UC_ARM_REG_LR)
+        c, there = self.c, self.past[-3][0]
         c.w8(DEPTH_ASKED, i := (c.r8(DEPTH_ASKED) + 1) % 7)
-        kind = 1 if 0x06604078 <= asked_from < 0x06604E88 else 3 if 0x065FEABA <= asked_from < 0x06600000 else 7            # 微动时，从头找时，别的
-        self.asked.append((i, kind, self.past[-3][0], self.want((self.n - 2) / self.fps)))
+        who, = struct.unpack("<I", self.uc.mem_read(self.uc.reg_read(UC_ARM_REG_R0), 4))        # 请求的头一个数，算完照抄在答案旁边（0x0659C176）：原厂只认自己问的
+        still = there == self.past[-2][0]       # 比的是前两格画面。锁定时原厂也问，镜头却没有动：两格糊得一样，只会说正好
+        self.asked.append((i, who, there, there if still else self.want((self.n - 2) / self.fps)))
         return 0
 
     def _answer_depth(self):
         c = self.c
-        for i, kind, there, right in self.asked:
+        for i, who, there, right in self.asked:
             at, steps = DEPTH + i * DEPTH_SIZE, self.depth(self.random, (right - there) / DEPTH_STEP)
             code = 8 - round(steps) if abs(steps) <= 7.5 else 31                                    # 1 到 15，8 是正好；差得太远就估不出来
             c.write(at, bytes(100) + bytes([min(max(code, 1), 15) if code != 31 else 31]) * 1728)   # 每一小块一个数，这里都一样
@@ -154,7 +162,7 @@ class Shot:
             for where, v in ((58, 1), (0x2224, 1), (0x2238, 0)):
                 c.w8(at + where, v)
             c.w32(at + 0x2234, 1)
-            c.w32(DEPTH_KIND + 4 * i, kind)
+            c.w32(DEPTH_WHO + 4 * i, who)
             c.w8(DEPTH_NEWEST, i)
         self.asked = []
 
@@ -168,7 +176,7 @@ class Shot:
             self.command = "by", signed(c.r16(0x090C60C6), 16), 60000.0
         elif what == WOBBLE:
             wide, shift = c.r16(0x090C60D2), signed(c.r16(0x090C60D4), 16)
-            self.command = "wobble", wide / 2 * (1 if c.r8(0x090C60D6) else -1), shift
+            self.command = "wobble", wide * (1 if c.r8(0x090C60D6) else -1), shift              # 往两边各走一个幅度：原厂从高的一头倒推正中，减的就是一个（0x06606CDE）
             self.wobbles.append((wide, shift))
         elif what in (32, 33, 34):
             self.command = "stop", 0, 0
@@ -205,10 +213,13 @@ class Shot:
             self.middle_at = limit((self.lens if self.middle_at is None else self.middle_at) + b)
             self.lens, self.going = limit(self.middle_at + a), None
             return self.lens, self.lens, False
+        if what == "by":            # 一步只有几十格，这一帧拍到的是走完以后的；原厂也这样算，清晰度记在上一帧报的位置上（0x06612246）。走多快由镜头自己报（0x0665AFF8），真机上还没有读到，按一步 5 到 30 毫秒算，成绩也差不多
+            self.lens, self.middle_at, self.going = limit(self.middle + a), None, None
+            return self.lens, self.lens, False
         if what:
             if self.middle_at is not None:
                 self.lens, self.middle_at = self.middle_at, None        # 不再微动：回到正中
-            self.going = {"to": (limit(a), b), "by": (limit(self.lens + a), b), "stop": None}[what]
+            self.going = {"to": (limit(a), b), "stop": None}[what]
         if self.going is None:
             return self.lens, self.lens, False
         (to, speed), start = self.going, self.lens
@@ -219,7 +230,7 @@ class Shot:
 
     def _sharpness(self, lens, t):
         off, left = lens - self.want(t), self.detail(t)
-        talk = 1 + 0.2 * math.sin(7 * t + self.phase) * math.sin(2.3 * t + self.phase)      # 说话、眨眼，细节的多少本来就在变
+        talk = 1 + self.talk * math.sin(7 * t + self.phase) * math.sin(2.3 * t + self.phase)
         return [int(300 + 8000 * (floor + (1 - floor) * talk * part * (1 + self.random.gauss(0, 0.004)) / (1 + (off / blur) ** 2)))
                 for blur, part, floor in zip(self.blur, (left, (1 + left) / 2), (self.floor, self.floor / 2))]      # 细节多少、噪点多少，都是对细的那种滤镜影响更大
 
@@ -249,6 +260,8 @@ class Shot:
         c.w32(0x090C62FC, self.n)
         c.w8(0x090C7A92, 1)
         c.w32(VAR["tick_ms"], int(self.ms))
+        c.w16(0x090C6700, self.focal)           # 焦距，毫米。原厂和开始对焦时的比，不一样就当作在变焦
+        c.w16(0x090C61EC, self.focal)           # 也是焦距。原厂乘上几倍、几十倍（0x0661EBEA），去比镜头说自己对着多远
         box = self._detector(t)
         c.w8(VAR["face_seen"], box > 0)
         if box:
@@ -278,7 +291,7 @@ class Shot:
 
 # ---- 不用台架 ----
 FOCAL, LOCKED = 0x066569C2, 0x065FE2C0
-ANSWERS = {0x0665D1FC: lambda a: {1: INFINITY, 10: NEAREST}[a[0]], 0x0661329A: 27, LENS_STEP: 500, 0x065FAA14: 1, FOCAL: 50, LOCKED: 4, 0x06605E9A: 1}
+ANSWERS = {0x0665D1FC: lambda a: {1: INFINITY, 10: NEAREST}[a[0]], 0x0661329A: 27, LENS_STEP: 500, 0x065FAA14: 1, FOCAL: 500, LOCKED: 4, 0x06605E9A: 1}
 # 依次是：行程的两头，一个焦深，一帧最多走多远，正在连续对焦，焦距，还锁着，亮度正在变
 
 
@@ -434,6 +447,7 @@ KINDS = {       # 表里的几列
     "噪点多": dict(floor=0.25),                                     # 糊透以后，清晰度还剩四分之一
     "没有估距": dict(depth=None),
     "85 毫米 f/1.8": dict(focal=85, f_number=1.8, nearest=7950),
+    "不会微动的镜头": dict(kind=4),
 }
 
 

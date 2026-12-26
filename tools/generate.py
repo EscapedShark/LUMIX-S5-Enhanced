@@ -116,7 +116,7 @@ def stock_header() -> str:
         out.append(f"#define stock_{name} (*({ptr})(uintptr_t){at:#010x}u)" + (f" /* {note} */" if note else ""))
     out.append(f"#define STOCK_GUI_RECV_SITE {sym.GUI_RECV_SITE:#010x}u")
     out.append(f"#define STOCK_GUI_RECV {0x067EA67A:#010x}u")
-    return "\n".join(x for x in out if x != "" or True) + "\n"
+    return "\n".join(out) + "\n"
 
 
 def stock_checks() -> str:
@@ -136,9 +136,11 @@ def catalog_header() -> str:
     enum([ident("A_", a.name) for a in catalog.ACTIONS], "ACTION_COUNT")
     out.append(f"#define PAGE_COUNT {len(catalog.PAGES)}")
     out.append(f"#define IMPORT_COUNT {sum(s.old is not None for s in catalog.SETTINGS)}")
+    out.append(f"#define RETIRED_COUNT {len(catalog.RETIRED)}")
     out += ["extern const SettingInfo k_settings[SETTING_COUNT];", "extern const PageInfo k_pages[PAGE_COUNT];",
             "extern const Group k_groups[GROUP_COUNT];", "extern const Want k_wants[];", "extern const uint32_t k_want_count;",
-            "extern const OldField k_old_fields[IMPORT_COUNT];", "extern const Known k_gui_code[];", "extern const uint32_t k_gui_code_count;"]
+            "extern const OldField k_old_fields[IMPORT_COUNT];", "extern const char *const k_retired[RETIRED_COUNT];",
+            "extern const Known k_gui_code[];", "extern const uint32_t k_gui_code_count;"]
     return "\n".join(out) + "\n"
 
 
@@ -215,6 +217,7 @@ def catalog_source() -> str:
                 new |= (s.old.values.get(v, v if v < len(s.values) else s.default) & 15) << (4 * v)
             out.append(f"    {{ {ident('S_', s.key)}, {s.old.offset:#04x}, {s.old.shift}, {s.old.mask:#04x}, {new:#010x}u }},")
     out.append("};\n")
+    out.append(f"const char *const k_retired[RETIRED_COUNT] = {{ {', '.join(map(cstr, catalog.RETIRED))} }};\n")
     out.append(stock_checks())
     return "\n".join(out)
 

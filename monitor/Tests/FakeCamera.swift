@@ -1,6 +1,6 @@
 import Foundation
 
-/// 假的 S5：照真相机的样子回答，也会照着使坏。取景、尺寸和对焦在真的 S5 上对过；拍照、读写设置照原厂固件写的（tests/test_tether.py 里跑的就是那几段）。
+/// 假的 S5：照真相机的样子回答，也会照着使坏。取景、尺寸和对焦在真的 S5 上对过；拍照、录像、读写设置照原厂固件写的（tests/test_tether.py 里跑的就是那几段）。
 /// 测试脚本和取景循环在不同的线程上用它，所以所有状态都在一把锁里。
 @dynamicMemberLookup
 final class FakeCamera: PTPPort, @unchecked Sendable {
@@ -19,8 +19,9 @@ final class FakeCamera: PTPPort, @unchecked Sendable {
         var shifting = 0                        // 正在换画面：改设置、放框、对焦、拍照，头几次都不肯
         var focusing = 0                        // 上一次对焦还没有完：再叫它对焦，头几次不理
         var staleArea = 0.0                     // 换了对焦区域以后，过几秒才报新的。真相机隔 0.1 秒才把设置抄一次给电脑看
-        var recording = false { didSet { changed = Date() } }
-        var lag = 0.0                           // 录像开始或停止以后，过几秒才报告新的状态
+        var recording = false { willSet { (stale, changed) = (reported, Date()) } }
+        var lag = 0.0                           // 按下录像键以后，过几秒才算数：报告新的状态，也照新的状态理不理“开始”和“停止”
+        var reported: Bool { Date().timeIntervalSince(changed) < lag ? stale : recording }
         var sizes = [LiveSize(height: 480, width: 640, kilobytes: 32, rate: 30), LiveSize(height: 624, width: 832, kilobytes: 190, rate: 30), LiveSize(height: 768, width: 1024, kilobytes: 290, rate: 30)]
         var size = LiveSize(height: 480, width: 640, kilobytes: 32, rate: 30)
         var flowing = false                     // 取景打开以后给过画面了，这时才能换尺寸
@@ -29,6 +30,8 @@ final class FakeCamera: PTPPort, @unchecked Sendable {
         var deaf: Set<UInt16> = []              // 这些命令一概不认
         var failing: Set<UInt16> = []           // 发这些命令时，连线出错
         var mute: Set<UInt16> = []              // 这些命令照做，但是回音丢了
+        var silent: Set<UInt16> = []            // 这些命令没有回音，连线从此不能再用
+        var holding: ((PTPCommand) -> Bool)?    // 这样的命令到了先压着，放开了才往下走
         var stalled = false                     // 卡着一帧没送完，一直说忙。光说“开始”不管用，要先关一次
         var inMenu = false                      // 在菜单、回放里：一直说忙，退出来就好
         var ignoresSize = 0, refusesSize = 0    // 前几次换尺寸答应了却没有换，或者不答应
@@ -43,7 +46,7 @@ final class FakeCamera: PTPPort, @unchecked Sendable {
         var delay: Duration = .zero             // 每条命令要多久
         var slow: [UInt16: Duration] = [:]      // 某几条命令要更久
 
-        fileprivate var changed = Date.distantPast, switched = Date.distantPast, areaWas: UInt16?, asked = 0, inside = 0
+        fileprivate var stale = false, changed = Date.distantPast, switched = Date.distantPast, areaWas: UInt16?, asked = 0, inside = 0
     }
 
     struct Unplugged: Error {}
@@ -71,8 +74,10 @@ final class FakeCamera: PTPPort, @unchecked Sendable {
         }
         defer { lock.withLock { state.inside -= 1 } }
         if delay > .zero { await Self.pause(delay) } else { await Task.yield() }
+        while lock.withLock({ state.holding?(command) == true }) { await Self.pause(.milliseconds(1)) }
         return try lock.withLock {
             if state.dead { throw Unplugged() }
+            if state.silent.contains(command.code) { throw Wire.Problem.silent(command.code) }
             if state.failing.contains(command.code) || command.code == 0x9706 && state.glitch() { throw Unplugged() }
             if state.expired { return PTPReply(code: PTPReply.notOpen) }
             let answer = state.deaf.contains(command.code) ? PTPReply(code: PTPReply.notSupported) : state.answer(command, data)
@@ -158,8 +163,8 @@ private extension FakeCamera.State {
             points.append([settings[0x0200_0072] ?? 0, x, y, size])
             spot = [x, y]
             return ok
-        case (0x940C, 0x0700_0011?): guard !recording else { return wrong }; recording = true; return ok
-        case (0x940C, 0x0700_0012?): guard recording else { return wrong }; recording = false; return ok
+        case (0x940C, 0x0700_0011?): guard !reported else { return PTPReply(code: 0x2002) }; recording.toggle(); return ok       // 只是按一下录像键。还不算数的时候再按，照最坏的算：又停了
+        case (0x940C, 0x0700_0012?): guard reported else { return PTPReply(code: 0x2002) }; recording = false; return ok
         case (0x9412, 0x0D00_0010?): (live, flowing) = (true, false); size = sizes.first ?? size; return ok
         case (0x9412, 0x0D00_0011?): (live, stalled, flowing) = (false, false, false); return ok
         case (0x9414, 0x0D80_0012?):
@@ -170,7 +175,7 @@ private extension FakeCamera.State {
         case (0x9414, 0x1200_0013?):
             if busyState > 0 { busyState -= 1; return PTPReply(code: PTPReply.busy) }
             var now = Data()
-            now.add(UInt16(recording != (Date().timeIntervalSince(changed) < lag) ? 1 : 0))
+            now.add(UInt16(reported ? 1 : 0))
             return reply(0x1200_0013, now)
         case (0x9415, 0x0D80_0011?):
             guard let data, data.count == 16, data.u32(0) == 0x0D80_0011, data.u32(4) == 8, let new = LiveSize(data, at: 8), sizes.contains(new) else { return wrong }

@@ -3,7 +3,7 @@
 DIAG(restarts, 1, "电源开关重启次数（不含装电池后的第一次）")
 DIAG(load_ms, 1, "载入时主程序用时，毫秒")
 DIAG(settings_from, 1, "设置来自：0 默认值，1 S5X.TXT，2 S5X.BAK，3 旧配置导入")
-DIAG(settings_ignored, 1, "设置文件里没有采用的行数")
+DIAG(settings_ignored, 1, "设置文件里没认出来的行数，以前有过的名称不算")
 DIAG(saves, 1, "写设置次数")
 DIAG(save_errors, 1, "写设置失败次数")
 DIAG(save_max_ms, 1, "写设置最长用时，毫秒")

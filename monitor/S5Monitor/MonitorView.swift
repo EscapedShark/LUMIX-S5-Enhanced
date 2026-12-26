@@ -1,13 +1,13 @@
 import SwiftUI
 
-private let accent = Color(red: 1, green: 0.72, blue: 0.2)      // 和相机里的菜单同一种颜色
+let accent = Color(red: 1, green: 0.72, blue: 0.2)      // 和相机里的菜单同一种颜色
 
 struct MonitorView: View {
     @StateObject var monitor = Monitor()
     @Environment(\.scenePhase) private var phase
-    @State private var controls = true                          // 文字和按钮显示着；收起来时只留一个淡淡的眼睛
-    @State private var fill = false                             // 填满屏幕，裁掉多出来的边
-    @State private var islandOnRight = false                    // 横着拿时，灵动岛在右边
+    @State var controls = true                                  // 文字和按钮显示着；收起来时只留一个淡淡的眼睛
+    @State var panel = false                                    // 画面辅助的面板开着
+    @State var islandOnRight = false                            // 横着拿时，灵动岛在右边
 
     var body: some View {
         ZStack {
@@ -15,11 +15,12 @@ struct MonitorView: View {
             if monitor.stage == .live {
                 GeometryReader { room in
                     let safe = room.safeAreaInsets, all = CGSize(width: room.size.width + safe.leading + safe.trailing, height: room.size.height + safe.top + safe.bottom)
-                    picture(CGSize(width: all.width, height: all.height - 2 * lift(all, safe))).frame(width: all.width, height: all.height, alignment: .top).ignoresSafeArea()
-                    if monitor.recordingSince != nil { Rectangle().strokeBorder(.red, lineWidth: 4).ignoresSafeArea().allowsHitTesting(false) }
+                    let band = band(all, safe)
+                    picture(CGSize(width: all.width, height: band.height)).padding(.top, band.top).frame(width: all.width, height: all.height, alignment: .top).ignoresSafeArea()
+                    if monitor.recording { Rectangle().strokeBorder(.red, lineWidth: 4).ignoresSafeArea().allowsHitTesting(false) }
+                    if panel { Color.clear.contentShape(Rectangle()).onTapGesture { panel = false }.ignoresSafeArea() }        // 点面板外面就收起来，不当成点了画面
                     overlay(room.size, all, safe)
                 }
-                if let paused = monitor.paused { Paused(why: paused) }
             } else {
                 Guide(stage: monitor.stage, hint: monitor.hint, log: monitor.log)
             }
@@ -58,42 +59,66 @@ struct MonitorView: View {
 
     /// 点画面上的一处，相机就对焦在那里。两个手指张开填满屏幕，捏拢看完整画面。
     private func picture(_ room: CGSize) -> some View {
-        let fit = Fit(picture: monitor.size, room: room, turn: monitor.turn, fill: fill)
+        let fit = monitor.fit(room)
         return ScreenView(screen: monitor.screen)
             .opacity(monitor.paused == nil ? 1 : 0.4)
             .contentShape(Rectangle())
             .onTapGesture { point in
                 if let place = fit.place(of: point) { monitor.focus(at: place) }
             }
-            .simultaneousGesture(MagnifyGesture().onEnded { if abs($0.magnification - 1) > 0.1 { fill($0.magnification > 1) } })
+            .simultaneousGesture(MagnifyGesture().onEnded { if abs($0.magnification - 1) > 0.1 { monitor.assist.fill = $0.magnification > 1 } })
+            .overlay { if monitor.assist.ratio != nil || monitor.assist.thirds || monitor.assist.cross { Guides(fit: fit, assist: monitor.assist) } }
             .overlay { if let mark = monitor.mark { Target().id(mark.id).position(fit.point(of: mark.place)) } }
             .frame(width: room.width, height: room.height)
     }
 
-    /// 相机和手机都竖着的时候，画面差不多和屏幕一样高：往上挪一点，底下正好放得下按钮，但是不挪到灵动岛后面去。
-    private func lift(_ all: CGSize, _ safe: EdgeInsets) -> CGFloat {
-        let spare = (all.height - all.width * monitor.size.height / max(1, monitor.size.width)) / 2       // 上下各空多高
-        return fill || all.width > all.height ? 0 : max(0, min(64 + safe.bottom + gap(safe) - spare, spare - safe.top))
+    /// 画面摆在屏幕的哪一段里，从上往下算。相机和手机都竖着的时候，画面差不多和屏幕一样高：往上挪一点，底下正好放得下按钮，但是不挪到灵动岛后面去。
+    /// 反挤压以后更高，躲不开灵动岛了，就缩到它和按钮之间。
+    private func band(_ all: CGSize, _ safe: EdgeInsets) -> (top: CGFloat, height: CGFloat) {
+        let spare = (all.height - all.width * monitor.shape.height / max(1, monitor.shape.width)) / 2, bottom = 64 + safe.bottom + gap(safe)     // 上下各空多高；按钮占多高
+        if monitor.assist.fill || all.width > all.height { return (0, all.height) }
+        return safe.top >= 40 && spare < safe.top ? (safe.top, all.height - safe.top - bottom) : (0, all.height - 2 * max(0, min(bottom - spare, spare - safe.top)))
     }
 
     /// 竖着拿时，按钮底下再空多少。全面屏底下那条横线已经让开了，就不用再空。
     private func gap(_ safe: EdgeInsets) -> CGFloat { safe.bottom > 0 ? 0 : 12 }
 
-    private func fill(_ on: Bool) {
-        fill = on
-        monitor.screen.fill(on)
-    }
-
     /// 尽量不挡画面。竖着拿：文字在灵动岛或刘海的两边，按钮在下。横着拿：手机比画面宽，两边空着，按钮放一边，文字放另一边。灵动岛或刘海占着一边的正中间，
     /// 按钮在它对面，文字分在它的上下两头。填满屏幕、画面本身很宽，或者手机没有刘海时，才压在画面上。
     ///
+    /// 色标、波形、画面为什么停住和说的话在当中一列，画面辅助的面板夹在这一列和按钮之间，谁也不盖住谁。色标和波形是用户自己开了要看的，收起文字和按钮时还留着；
+    /// 色标还得让人知道画面的颜色不是真的。放不下的时候先收起波形，字要写全。
+    ///
     /// room 是让开了灵动岛和圆角的那一块，里面的位置从它的左上角算起；all 是整个屏幕。
     @ViewBuilder private func overlay(_ room: CGSize, _ all: CGSize, _ safe: EdgeInsets) -> some View {
-        let spare = fill ? 0 : (all.width - all.height * monitor.size.width / max(1, monitor.size.height)) / 2     // 两边各空多宽
-        let upright = all.width <= all.height, ears = upright && safe.top >= 40
-        if !upright, spare >= 72 {
+        let shape = panel ? monitor.size : monitor.shape        // 面板开着时，照没有填满、没有反挤压的样子排：不能一点，面板就从手指底下跑开
+        let spare = monitor.assist.fill && !panel ? 0 : (all.width - all.height * shape.width / max(1, shape.height)) / 2      // 两边各空多宽
+        let upright = all.width <= all.height, ears = upright && safe.top >= 40, sides = !upright && spare >= 72
+        let above = upright && (panel || shape.width > shape.height)      // 波形平常在底下。竖着拿手机、相机横着拍时，画面上面空着，放那里；面板占了底下时也是
+        let lines = { (wave: Bool) in VStack(alignment: .leading, spacing: 10) {
+            if controls, !ears, !sides {
+                ViewThatFits(in: .horizontal) { HStack(spacing: 10) { status; detail }; HStack(spacing: 10) { status } }.lineLimit(1).modifier(Tag()).allowsHitTesting(false)
+            }
+            if monitor.assist.colors { Legend(assist: monitor.assist) }
+            if wave, above { WaveView(wave: monitor.wave, assist: monitor.assist) }
+            if controls, !sides { giveBack("还原对焦区域") }
+            Spacer(minLength: 0)
+            if let paused = monitor.paused {
+                Paused(why: paused).frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
+            }
+            if let message = monitor.message { Text(message).fixedSize(horizontal: false, vertical: true).modifier(Tag()).allowsHitTesting(false).frame(maxWidth: sides ? .infinity : nil) }
+            if wave, !above { WaveView(wave: monitor.wave, assist: monitor.assist) }
+        } }
+        let column = ViewThatFits(in: .vertical) { lines(monitor.assist.wave); lines(false) }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        let across = HStack(spacing: 12) {
+            if panel, islandOnRight { AssistPanel(monitor: monitor) }
+            column.frame(minHeight: 0, maxHeight: .infinity, alignment: .top)       // 还是放不下，就往下多出一点，不把旁边的面板顶开
+            if panel, !islandOnRight { AssistPanel(monitor: monitor) }
+        }
+        if sides {
             let reach = min(spare, 146) / 2, left = -safe.leading, right = room.width + safe.trailing, middle = all.height / 2 - safe.top     // 画面很窄时，按钮也要在手边
-            buttons(AnyLayout(VStackLayout(spacing: 20))).position(x: islandOnRight ? left + reach : right - reach, y: middle)
+            buttons(AnyLayout(VStackLayout(spacing: between(all.height)))).position(x: islandOnRight ? left + reach : right - reach, y: middle)
             if controls {
                 VStack(alignment: .leading, spacing: 3) {
                     status
@@ -105,20 +130,22 @@ struct MonitorView: View {
                     .frame(width: 2 * reach - 16, height: all.height - 66, alignment: .leading)         // 上下各让开屏幕的圆角
                     .position(x: islandOnRight ? right - reach : left + reach, y: middle)
             }
-            if let message = monitor.message { Text(message).modifier(Tag()).position(x: room.width / 2, y: room.height - 24).allowsHitTesting(false) }
+            across.padding(.vertical, 12).frame(width: all.width - 4 * reach - 16, height: room.height).position(x: all.width / 2 - safe.leading, y: room.height / 2)
         } else {
-            ZStack(alignment: upright ? .bottom : islandOnRight ? .leading : .trailing) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if controls {
-                        if !ears { HStack(spacing: 10) { status; detail }.modifier(Tag()).allowsHitTesting(false) }
-                        giveBack("还原对焦区域")
+            Group {
+                if upright {
+                    VStack(spacing: 12) {
+                        column
+                        if panel { AssistPanel(monitor: monitor).layoutPriority(1) }
+                        buttons(AnyLayout(HStackLayout(spacing: between(room.width))))
                     }
-                    Spacer()
-                    if let message = monitor.message { Text(message).modifier(Tag()).allowsHitTesting(false) }
+                } else {
+                    HStack(spacing: 12) {
+                        if !islandOnRight { across }
+                        buttons(AnyLayout(VStackLayout(spacing: between(room.height))))
+                        if islandOnRight { across }
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.bottom, upright ? 72 : 0)                                             // 竖着拿时，底下是按钮
-                buttons(upright ? AnyLayout(HStackLayout(spacing: 20)) : AnyLayout(VStackLayout(spacing: 20)))
             }
             .padding([.top, .horizontal], 12).padding(.bottom, upright ? gap(safe) : 12)
             if controls, ears {
@@ -128,18 +155,19 @@ struct MonitorView: View {
         }
     }
 
+    /// 五个按钮排在这么长的地方，中间隔多远。手机把显示放大以后，要挤一点才放得下。
+    private func between(_ length: CGFloat) -> CGFloat { min(20, (length - 24 - 3 * 46 - 2 * 60) / 4) }
+
     private func buttons(_ layout: AnyLayout) -> some View {
         layout {
             Group {
                 Button { monitor.focus() } label: { Image(systemName: "viewfinder").modifier(Round()) }.accessibilityLabel("对焦")
                 shutterButton
                 recordButton
-                Button { fill(!fill) } label: {
-                    Image(systemName: fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").modifier(Round())
-                }.accessibilityLabel(fill ? "完整画面" : "填满屏幕")
+                Button { panel.toggle() } label: { Image(systemName: "slider.horizontal.3").foregroundStyle(panel ? accent : .white).modifier(Round()) }.accessibilityLabel(panel ? "收起画面辅助" : "画面辅助")
             }
             .opacity(controls ? 1 : 0).allowsHitTesting(controls).accessibilityHidden(!controls)
-            Button { withAnimation(.easeOut(duration: 0.15)) { controls.toggle() } } label: {
+            Button { withAnimation(.easeOut(duration: 0.15)) { (controls, panel) = (!controls, false) } } label: {
                 Image(systemName: controls ? "eye.slash" : "eye").modifier(Round()).opacity(controls ? 1 : 0.35)     // 只能淡图案：整个按钮淡过一半，iOS 27 就不让它收点击了
             }.accessibilityLabel(controls ? "只看画面" : "显示按钮")
         }
@@ -161,6 +189,8 @@ struct MonitorView: View {
                 let s = max(0, Int(now.date.timeIntervalSince(since)))
                 Text(String(format: "● %02d:%02d", s / 60, s % 60)).foregroundStyle(.red)
             }
+        } else if monitor.recording {
+            Text("● 录像中").foregroundStyle(.red)
         }
         Text(verbatim: monitor.camera)
     }
@@ -172,7 +202,7 @@ struct MonitorView: View {
 
     /// 白的拍照，红的录像。录像的时候不能拍照。
     private var shutterButton: some View {
-        let busy = monitor.shooting != nil, off = monitor.recordingSince != nil || monitor.switching
+        let busy = monitor.shooting != nil, off = monitor.recording || monitor.switching
         return Button { monitor.shoot() } label: {
             ZStack {
                 Circle().strokeBorder(.white, lineWidth: 3).frame(width: 60, height: 60)
@@ -185,7 +215,7 @@ struct MonitorView: View {
     }
 
     private var recordButton: some View {
-        let on = monitor.recordingSince != nil
+        let on = monitor.recording
         return Button { monitor.toggleRecording() } label: {
             ZStack {
                 Circle().strokeBorder(.white, lineWidth: 3).frame(width: 60, height: 60)
@@ -262,7 +292,7 @@ struct Guide: View {
     private static let steps = [
         "相机菜单“设置 → IN/OUT → USB”：USB 模式选 PC(Tether)，USB供电关掉。只要改一次。",
         "相机开机，拨盘转到要用的模式。",
-        "用两头都是 USB‑C 的数据线接上手机。只能充电的线不行。",
+        "用两头都是 USB‑C 的数据线接上相机。只能充电的线不行。",
     ]
 
     var body: some View {

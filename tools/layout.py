@@ -11,7 +11,6 @@ OURS = (BOOT_AT, LOADER_STATE)
 
 LOADER_TABLE = 0x070FC000   # 底座加载器的回调表
 LOADER_ABI = 4
-LOADER_LIMIT = 0x50000
 
 CARD_LUTS = 8               # 存储卡上最多几个自定义 LUT
 MENU_VALUE = 300            # 菜单里取值一栏多宽，像素

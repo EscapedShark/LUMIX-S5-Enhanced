@@ -5,13 +5,15 @@ import unittest
 from unittest import mock
 
 from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_R0
 
 import catalog
 from catalog import stock as sym
 from catalog.model import Call, Group, Half, Insert
 from tools import layout, stock, thumb
-from tests.camera import ALIAS, BACK, IMG_END, IMG, LEFT, RIGHT, ROOT, SCRATCH, STACK, VAR, Camera, base_images, info
+from tests.camera import ALIAS, BACK, IMG_END, IMG, LEFT, RIGHT, ROOT, SCRATCH, STACK, VAR, base_images, info
 from tests.helpers import INDEX, SETTINGS_AT, camera, changed, turn
+from tests.video import APSC, FULL, PIXEL, QUALITIES, copy
 
 GOLDEN = json.loads((ROOT / "tests/golden/old_firmware.json").read_text(encoding="utf-8"))
 CALLS = [(g.name, it) for g in catalog.GROUPS for it in g.items if isinstance(it, (Call, Insert))]
@@ -21,20 +23,51 @@ def setting_for(group):
     """打开哪一项会用到这个改动组。"""
     return next({s.key: len(s.values) - 1} for s in catalog.SETTINGS for groups in s.needs.values() if group in groups)
 
+
+def together(group) -> list:
+    """一组里同在一个对齐的 8 字节里的几处；只有一处的不算。"""
+    blocks = {}
+    for it in group.items:
+        if isinstance(it, Half):
+            blocks.setdefault(it.at // 8, []).append(it)
+    return [halves for halves in blocks.values() if len(halves) > 1]
+
+
+def states(c, look, change) -> list:
+    """change 期间，我们的每条指令执行之前，look() 依次是什么；连着一样的只记一次。关机可能停在其中任何一刻。"""
+    seen = [look()]
+
+    def step(*_):
+        if (now := look()) != seen[-1]:
+            seen.append(now)
+    h = c.uc.hook_add(UC_HOOK_CODE, step, begin=layout.BOOT_AT, end=layout.LOADER_STATE - 1)
+    c.uc.ctl_flush_tb()                                 # 已经翻译过的代码块不会自动带上新钩子
+    c.limit = 0
+    change()
+    c.uc.hook_del(h)
+    c.uc.ctl_flush_tb()
+    step()
+    return seen
+
 # 新设置的取值 -> 旧版里等价的取值
 SAME_AS_OLD = {
     ("video.unlock", 1): "video_unlock=1", ("video.unlimited", 1): "video_unlimit_rec=1",
     ("video.hdmi", 1): "video_hdmi_mode=1", ("video.cinema", 1): "cinema_mode=1",
     ("video.nr3d_off", 1): "video_3dnr_off=1", ("video.menu", 1): "video_menu_preset=2", ("video.menu", 3): "video_menu_preset=3",
-    ("burst.photo6k", 1): "burst_6k_boost=1", ("view.hz120", 1): "flash120_mode=2", ("card.fast_playback", 1): "sd_playback_fix=1",
+    ("view.hz120", 1): "flash120_mode=2", ("card.fast_playback", 1): "sd_playback_fix=1",
 }
 # 没有可比的：旧版的 LUT 只改显示，现在改的是图像处理（test_lut）；旧版的“仅官方”并不筛选；旧版没有降码率（test_rate），也没有 48p 的两种尺寸可选（test_wide）；
 # 格式化保护和连拍的钩子换了位置，运行真实的原厂代码来检查（test_storage、test_burst）；旧版也没有人脸追焦（test_focus）。
 NOT_AS_OLD = {("video.menu", 2), ("video.unlock", 2), ("video.hevc_rate", 1), ("video.hevc_rate", 2), ("card.format_guard", 1), ("burst.dial2", 1), ("burst.electronic", 1), ("burst.electronic", 2), ("burst.afc", 1), ("burst.afc", 2),
               ("color.on", 1), ("focus.face", 1)}
-# 有意与旧版不同的地方：“解锁录像格式”还带着旧版没有的 4K 47.95p 和几种全画幅规格（test_full60、test_wide）；真 24.00p 和 ALL-I 拿掉了（PLAN 第 7 节）。
+# 有意与旧版不同的地方：“解锁录像格式”还带着旧版没有的 4K 47.95p 和几种全画幅规格（test_full60、test_wide）；真 24.00p 和 ALL-I 拿掉了，原因写在 firmware/features/video.c 开头。
 FULL_FRAME, NEW_QUALITY = ("class_48p", "sizes", "full60", "wide_sensor", "wide", "full_pick"), 0x9D
-ADDED = {("video.unlock", 1): {at for g in catalog.GROUPS if g.name in FULL_FRAME for it in g.items for at in ((it.at,) if isinstance(it, Half) else (it.at, it.at + 2))}}
+ADDED = {("video.unlock", 1): {at for g in catalog.GROUPS if g.name in FULL_FRAME for it in g.items for at in ((it.at,) if isinstance(it, Half) else (it.at, it.at + 2))},
+         ("video.cinema", 1): {0x065255F2}}
+# 旧版改过、现在写法不同或者不改了的地方，结果由 test_effects 用真实的原厂代码核对。两处帧率检查换了写法，写到一半时也不会答错；
+# V-Log 只换跳转表里的一格，旧版的另外几处，有的原厂本来就是 0，有的别的格调也在用。
+REWRITTEN = {("video.unlock", 1): {0x066B7898, 0x066B789A, 0x066B789C, 0x066B789E, 0x066B78A0, 0x066B78B4, 0x066B78B6, 0x066B78B8, 0x066B78BA},
+             ("video.cinema", 1): {0x06524AA8, 0x06524AAA, 0x06524AAC, 0x065256B4, 0x065256B6, 0x065256B8, 0x0652DA84, 0x067C936A, 0x067C936C, 0x067C936E, 0x067CD284}}
 # 传感器模式表后面各多出两行：全画幅 60/50p，21:9 48p 和 50p。所以条目数大一些；前面的内容照样逐字节比较。
 LONGER = {0x06FB077C: 2, 0x06FB0784: 2}
 
@@ -85,10 +118,13 @@ class AgainstOldFirmware(unittest.TestCase):
         self.assertEqual(covered, set(SAME_AS_OLD) | NOT_AS_OLD, "每个会改动相机的取值都要有对照")
         for (key, value), old in SAME_AS_OLD.items():
             with self.subTest(key=key, value=value):
-                c = camera({key: value})
+                c, rewritten = camera({key: value}), REWRITTEN.get((key, value), set())
                 now, expected = changed(c), set()
+                self.assertLessEqual(rewritten, {int(at, 16) for at, *_ in GOLDEN[old]})
                 for at, kind, *rest in GOLDEN[old]:
                     at = int(at, 16)
+                    if at in rewritten:
+                        continue
                     if kind == "half":
                         expected.add(at)
                         self.assertEqual(c.r16(at) - LONGER.get(at, 0), int(rest[1], 16), hex(at))
@@ -105,7 +141,7 @@ class AgainstOldFirmware(unittest.TestCase):
                         expected |= {h for h in (at, at + 2) if h in now}
                     else:
                         self.fail(f"引擎还不支持 {kind}")
-                self.assertLessEqual(now - expected, ADDED.get((key, value), set()))
+                self.assertLessEqual(now - expected, ADDED.get((key, value), set()) | rewritten)
                 self.assertEqual(expected - now, set())
 
     def test_uncached_alias_sees_the_same(self):
@@ -168,6 +204,65 @@ class Engine(unittest.TestCase):
         for hook in hooks:
             c.uc.hook_del(hook)
 
+    def test_a_block_is_written_at_once(self):
+        """挨着的几处多半是同一段代码。同在一个对齐的 8 字节里的，装和撤的每一刻都是全旧或者全新。"""
+        for s in catalog.SETTINGS:
+            needs = {name for names in s.needs.values() for name in names}
+            blocks = [halves for g in catalog.GROUPS if g.name in needs for halves in together(g)]
+            if not blocks:
+                continue
+            c = camera({})
+            look = lambda: [tuple(c.r16(h.at) for h in halves) for halves in blocks]
+            seen = states(c, look, lambda: self.set(c, s.key, len(s.values) - 1)) + states(c, look, lambda: self.set(c, s.key, 0))
+            for halves, now in zip(blocks, zip(*seen)):
+                self.assertEqual(set(now), {tuple(h.stock for h in halves), tuple(h.value for h in halves)}, f"{s.key} {halves[0].at:#x}")
+
+    def test_every_core_gets_to_see_it(self):
+        """四个核心各有各的缓存。每一处都关着中断写：写进缓存，把这一行赶出去，再绕过缓存写一遍，等它写到；一批都写完，
+        才让所有核心丢掉旧指令。少一步，别的核心就可能一直执行旧的，或者先看到后写的。"""
+        c, steps = camera({}), []
+        needs = next(names for s in catalog.SETTINGS if s.key == "video.unlock" for names in s.needs.values())
+        places = {it.at // 8 for g in catalog.GROUPS if g.name in needs for it in g.items}
+        wait, forget = ("等写到",), ("丢掉旧指令",)
+        masked = lambda: bool(c.uc.reg_read(UC_ARM_REG_CPSR) & 0x80)
+
+        def step(*now):
+            if steps[-1:] != [now]:                     # 一条指令写两个字，会报两次
+                steps.append(now)
+
+        def instruction(uc, at, size, _):
+            code = int.from_bytes(uc.mem_read(at, size), "little")
+            if code == 0x8F4FF3BF:                      # dsb sy
+                step(*wait)
+            elif code & 0x0FFFFFFF == 0x0F3EEE07:       # mcr p15, 0, rN, c7, c14, 1
+                step("赶出缓存", uc.reg_read(UC_ARM_REG_R0 + (code >> 28)) // 32, masked())
+            elif code & 0x0FFFFFFF == 0x0F11EE07:       # mcr p15, 0, rN, c7, c1, 0
+                step(*forget)
+        c.uc.hook_add(UC_HOOK_CODE, instruction, begin=layout.BOOT_AT, end=layout.LOADER_STATE - 1)
+        for what, alias in (("写", 0), ("绕过缓存写", ALIAS)):
+            c.on_write([(IMG | alias, IMG_END | alias)], lambda _, at, __, what=what: at // 8 in places and step(what, at // 8, masked()))
+        c.uc.ctl_flush_tb()
+        for value in (1, 0):
+            steps.clear()
+            self.set(c, "video.unlock", value)
+            order = [s[1] for s in steps if s[0] == "写"]
+            self.assertEqual(set(order), places)
+            begin = steps.index(("写", order[0], True))
+            self.assertEqual(steps[begin:steps.index(forget, begin) + 1],
+                             [s for at in order for s in (("写", at, True), wait, ("赶出缓存", at // 4, True), wait, ("绕过缓存写", at, True), wait)] + [forget])
+
+    # 离得这么近，却跨在两个对齐的 8 字节之间，只能分两次写：4K 全画幅的裁切、PAL 帧率检查、取景的模式表。
+    # 中间那一刻为什么无害，写在目录里，test_effects.Halfway 用真实的原厂代码跑过。
+    TWO_WRITES = {0x0653D64A, 0x066B78B8, 0x06FAF808}
+
+    def test_what_takes_two_writes_is_known(self):
+        found = set()
+        for g in catalog.GROUPS:
+            at = sorted(it.at for it in g.items if isinstance(it, Half))
+            found |= {b for a, b in zip(at, at[1:]) if b - a < 8 and a // 8 != b // 8}
+        self.assertEqual(found, self.TWO_WRITES, "新加的要先弄清中间那一刻有没有害")
+        self.assertFalse([at for at in found if at % 32 == 0], "不在同一条指令缓存行里，别的核心还会看到别的搭配")
+
     def test_shared_groups_stay_while_someone_needs_them(self):
         c = camera({"video.cinema": 1, "video.nr3d_off": 1})
         at = 0x06514FBC
@@ -177,16 +272,16 @@ class Engine(unittest.TestCase):
         self.assertEqual(c.r16(at), 0xD006)
 
     def test_a_group_with_an_unknown_word_is_not_touched(self):
-        c = camera({})
-        c.w16(0x065256B8, 0x1234)
-        self.set(c, "video.cinema", 1)
-        group = next(i for i, g in enumerate(catalog.GROUPS) if g.name == "cinema")
+        c, at = camera({}), 0x066B78B6
+        c.w16(at, 0x1234)
+        self.set(c, "video.unlock", 1)
+        group = next(i for i, g in enumerate(catalog.GROUPS) if g.name == "fps_pal")
         self.assertTrue(c.diag("groups_refused")[0] >> group & 1)
-        self.assertEqual(c.diag("refused_at"), 0x065256B8)
+        self.assertEqual(c.diag("refused_at"), at)
         self.assertEqual(c.diag("refused_word"), 0x1234)
         for h in catalog.GROUPS[group].items:
-            self.assertEqual(c.r16(h.at), 0x1234 if h.at == 0x065256B8 else h.stock, "整组都没有写")
-        self.assertEqual(c.r16(0x06514FBC), 0xE006, "别的组照常生效")
+            self.assertEqual(c.r16(h.at), 0x1234 if h.at == at else h.stock, "整组都没有写")
+        self.assertEqual(c.r16(0x067E6DD0 + 4 * 0xC6), 0x03FC, "别的组照常生效")
 
     def test_reloaded_stock_data_is_made_good(self):
         c = camera({"video.unlock": 1})
@@ -250,17 +345,6 @@ class CallSites(unittest.TestCase):
                     c.call(it.at, *self.ARGS[it.hook])
                 self.assertEqual(entered, [it.hook])
 
-    def states(self, c, at, change) -> set:
-        """change 期间，我们的每条指令执行之前，那条 BL 是什么内容。关机可能停在其中任何一刻。"""
-        seen = set()
-        h = c.uc.hook_add(UC_HOOK_CODE, lambda *_: seen.add(c.r32(at)), begin=layout.BOOT_AT, end=layout.LOADER_STATE - 1)
-        c.uc.ctl_flush_tb()
-        c.limit = 0
-        change()
-        c.uc.hook_del(h)
-        c.uc.ctl_flush_tb()
-        return seen | {c.r32(at)}
-
     def test_a_call_is_written_by_a_single_instruction(self):
         """关机可能停在任意一条指令上：任何时候看，那条 BL 要么是原厂的，要么是我们的。"""
         for group, it in CALLS:
@@ -272,8 +356,8 @@ class CallSites(unittest.TestCase):
                 c.w8(SETTINGS_AT + INDEX[key], to)
                 c.tick(2000)
                 c.raw(up=1)
-            seen = self.states(c, it.at, lambda: flip(value)) | self.states(c, it.at, lambda: flip(0))
-            self.assertEqual(seen, {stock.u32(it.at), camera(on).r32(it.at)}, it.hook)
+            seen = states(c, lambda: c.r32(it.at), lambda: flip(value)) + states(c, lambda: c.r32(it.at), lambda: flip(0))
+            self.assertEqual(set(seen), {stock.u32(it.at), camera(on).r32(it.at)}, it.hook)
             self.assertEqual(thumb.decode_branch(it.at, camera(on).r32(it.at)), (info()["symbols"][it.hook] & ~1, getattr(it, "link", True)), "换过去的还是同一种指令")
 
     def test_what_an_older_version_left_is_recognised(self):
@@ -332,15 +416,15 @@ class QualityList(unittest.TestCase):
             out.append((q, state))
         self.fail("列表没有结尾")
 
-    def prepared(self, values, pal=False, container=6, cropped=False, in_use=0, limited=0):
+    def prepared(self, values, pal=False, container=6, area=FULL, in_use=0, limited=0, small_lens=0):
         def setup(c):
             c.w16(VAR["quality"], in_use)
-            c.real = [(0x0668CF00, 0x0668D260), (0x06692F80, 0x06693240), (0x06651E00, 0x06652000), (0x06462800, 0x06462D00), (0x0645DC00, 0x0645DE00),
-                      (0x066B2800, 0x066B2900), (0x067E6D00, 0x067E7200)]
-            c.answers = {0x066B48DA: container, 0x066B7308: limited, 0x0645DCE0: 1, 0x066B75F0: 1}     # 6 = MOV；是否只放行 1080p；允许裁切；机型支持
+            c.real = [(0x0668CF00, 0x0668D260), (0x06692F80, 0x06693240), (0x06651E00, 0x06652000), (0x06462800, 0x06462D00), (0x0645DC00, 0x0645DE00), (0x0645D7C4, 0x0645D7C6),
+                      (0x066B2800, 0x066B2900), (0x066B709C, 0x066B70B4), (0x067E6D00, 0x067E7200)]
+            c.answers = {0x066B48DA: container, 0x066B7308: limited, 0x0668642E: small_lens, 0x066B75F0: 1}    # 6 = MOV；是否只放行 1080p；装着 APS-C 镜头；没有筛选
             c.w8(0x08CC59EC, int(pal))
-            c.w8(0x08CC5485, int(cropped))              # 图像区域设为 APS-C
-            c.write(0x08AA45E0, b"".join(struct.pack("<10I", q, 6, *[0] * 8) for q in range(256)) + struct.pack("<I", 0x8100))     # 规格记录，都算 MOV
+            c.w8(0x08CC5485, area)
+            copy(c, 0x08AA45E0, QUALITIES, 222 * 40)    # 录像规格表
             for at, menu in ((0x08A68B6C, (0x92, 0x94, 0x95, 0x96)), (0x08A68C84, (0x93, 0xFE, 0xFF))):     # 原厂开机时建好的模板
                 c.write(at, b"".join(struct.pack("<4H", q, 0x0101, 0, 0) for q in menu) + struct.pack("<4H", 0xFFFF, 0, 0, 0))
         return camera(values, setup)
@@ -351,9 +435,32 @@ class QualityList(unittest.TestCase):
         for q in (0xED, 0xF1, 0x8B, 0xC6, 0x92):
             self.assertEqual(rows.get(q), 4, f"{q:#x} 应在列表里并且可选")
         self.assertIn(0x80ED, rows)
-        rows = dict(self.rows(self.prepared({"video.unlock": 1}, cropped=True)))
-        self.assertEqual([rows.get(q) for q in (0x80ED, 0x808B, 0x8092)], [4, 4, 4], "裁切模式下放行的是裁切版本")
-        self.assertFalse({q & 0xFFF for q in rows} & {0xEF, 0xF0}, "5.4K 片门绝不能出现")
+        rows = dict(self.rows(self.prepared({"video.unlock": 1}, area=PIXEL)))
+        self.assertEqual([rows.get(q) for q in (0x808B, 0x8092, 0xED, 0xC6)], [4, 4, 4, 4], "PIXEL/PIXEL 时放行的是另一份；6K、5.9K 和 120/100p 没有另一份，照旧")
+        self.assertFalse({q & 0x7FFF for q in rows} & set(sym.FORBIDDEN_QUALITIES), "5.4K 片门绝不能出现")
+
+    def test_what_a_small_lens_rules_out(self):
+        """README 写着的：装 APS-C 镜头时，6K 3:2 和 5.9K 在列表里是灰的（2），别的照样能选（4）。图像区域选哪一种，都不影响我们加的规格。"""
+        for pal, ours, large in ((False, {0xED, 0xF4, 0xF1, 0x8B, 0xC6, 0x9D}, {0xED, 0xF4, 0xF1}), (True, {0xF3, 0x8C, 0xC7}, {0xF3})):
+            for area in (FULL, APSC, PIXEL):
+                for small_lens in (0, 1):
+                    rows = dict(self.rows(self.prepared({"video.unlock": 1}, pal=pal, area=area, small_lens=small_lens)))
+                    self.assertEqual({q: max(rows[q], rows.get(q | 0x8000, 0)) for q in ours}, {q: 2 if small_lens and q in large else 4 for q in ours}, (pal, area, small_lens))
+
+    def test_forbidden_qualities_never_get_in(self):
+        """在相机上会黑屏挂死的规格，菜单里不能有，两种制式的放行名单里也不能有。"""
+        for pal in (False, True):
+            for unlock in range(3):
+                for menu in range(4):
+                    c = self.prepared({"video.unlock": unlock, "video.menu": menu}, pal=pal)
+                    c.call(self.REFRESH)                    # 都关着时没有人请原厂重建
+                    found = {q & 0x7FFF for q, _ in self.rows(c)}
+                    for pointer in (0x06462C34, 0x06462C40):
+                        h = struct.unpack("<200H", c.read(c.r32(pointer) & ~ALIAS & 0xFFFFFFFF, 400))
+                        allowed = {q & 0x7FFF for q in h[:h.index(0xFFFF)]}
+                        self.assertGreater(len(allowed), 10)
+                        found |= allowed
+                    self.assertFalse(found & set(sym.FORBIDDEN_QUALITIES), (pal, unlock, menu))
 
     def test_pal_gets_its_own_list(self):
         c = self.prepared({"video.unlock": 1}, pal=True)

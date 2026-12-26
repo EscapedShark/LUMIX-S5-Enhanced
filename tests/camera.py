@@ -13,7 +13,6 @@ import json
 import mmap
 import random
 import struct
-import subprocess
 import tempfile
 from pathlib import Path
 

@@ -14,7 +14,7 @@
 static Lock g_render;
 static Scene g_scene;           /* 最近画的内容 */
 static struct {
-    uint32_t rev;               /* 屏幕上的是哪一次改动之后的状态 */
+    uint32_t rev, since;        /* 屏幕上的是哪一次改动之后的状态；从什么时候开始 */
     uint32_t number;
     int32_t w, h;               /* 菜单画面大小；0 为没有画过 */
     bool repeated;
@@ -28,13 +28,19 @@ bool overlay_current(void) {
     return s.w && s.rev == __atomic_load_n(&ui.rev, __ATOMIC_ACQUIRE);
 }
 
+uint32_t overlay_seen_ms(void) {
+    if (!overlay_current()) return 0;
+    barrier(); /* 先看到新的状态，再取时刻 */
+    return clock_ms() - s.since;
+}
+
 bool overlay_size(int32_t *w, int32_t *h) {
     *w = s.w;
     *h = s.h;
     return s.w != 0;
 }
 
-static bool notice_over(void) { return clock_ms() - ui.notice_ms >= NOTICE_MS; }
+static bool notice_over(void) { return clock_ms() - ui.notice_ms >= (ui.notice == NOTICE_UNKNOWN_LINES ? 3u : 1u) * NOTICE_MS; } /* 有几行没认出来，只说这一次，要看得清 */
 
 /* 没有人按键，画面也该换了：换了一块屏幕、短消息到时间了、LUT 套不套得上变了。 */
 bool overlay_aged(void) { return g_scene.evf != evf_active() || (g_scene.notice && notice_over()) || g_scene.lut_idle != lut_idle(); }
@@ -54,10 +60,11 @@ static bool take_scene(Scene *to, uint32_t *rev) {
     uint8_t rows = k_pages[ui.page].count;
     *to = (Scene){
         .view = ui.view, .page = ui.page, .cursor = ui.cursor < rows ? ui.cursor : 0u, .top = ui.top < rows ? ui.top : 0u,
-        .notice = ui.notice && !notice_over() ? ui.notice : NOTICE_NONE, .evf = evf_active(),
+        .notice = ui.notice && !notice_over() ? ui.notice : NOTICE_NONE, .lines = ui.lines, .evf = evf_active(),
         .missing = (uint8_t)features_missing(), .active = (uint8_t)features_active(),
-        .unsaved = keep.unsaved, .save_failed = keep.save_failed, .later = features_waiting(),
-        .lut_idle = lut_idle(), .lut_always_full = lut_always_full(), .settings = keep.settings,
+        .unsaved = keep.unsaved, .save_failed = keep.save_failed, .spare = keep.spare == SPARE_SAVED,
+        .recording = keep.apply_later, .later = features_waiting(),
+        .lut_idle = lut_idle(), .lut_always_full = lut_always_full(), .slot = keep.drive + 1u, .settings = keep.settings,
     };
     for (uint32_t i = 0; to->missing && i < SETTING_COUNT; ++i) to->refused[i] = feature_missing((uint8_t)i);
     if (lut_trouble(to->lut_idle)) to->refused[S_COLOR_LUT] = 1;
@@ -150,6 +157,8 @@ static Drew paint(uint32_t display, uint32_t surface, bool ours, bool on_screen,
         return DREW_TORN;
     }
     if (fresh && on_screen && rev != s.rev) {
+        s.since = clock_ms();
+        barrier(); /* 按键在别的核心上处理：看到新的状态时，时刻已经写好 */
         s.rev = rev;
         diag.latency[diag.latency_at[0]++ % COUNT(diag.latency)] = clock_ms() - ui.input_ms;
     }

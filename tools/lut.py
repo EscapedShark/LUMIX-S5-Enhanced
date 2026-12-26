@@ -113,6 +113,9 @@ def parse(text: str) -> Cube:
             raise LutError(f"第 {number} 行看不懂：{line[:40]}") from None
     if not 2 <= size <= 129 or len(data) != size ** 3:
         raise LutError(f"不是完整的三维 .cube：LUT_3D_SIZE 是 {size}，有 {len(data)} 行数据")
+    most = max(map(max, data))
+    if most > 16:                               # 别的格式也写 LUT_3D_SIZE：相机的“LUT查看助手”用的 .vlt，数值到 4095
+        raise LutError(f"数值最大到 {most:g}，.cube 里应当是 0 到 1。像是 .vlt 这类别的格式，请先换算成 .cube")
     numbers = (*low, *high, *(x for c in data for x in c))
     if len(low) != 3 or len(high) != 3 or not all(map(math.isfinite, numbers)) or not all(0 < b - a < math.inf for a, b in zip(low, high)):
         raise LutError("输入范围或数据有误")
@@ -435,10 +438,27 @@ def builtin() -> list[bytes]:
     return [r for _, r in out]
 
 
+def order(luts) -> tuple:
+    """菜单里第几个是哪个编号：先是“未选”，再是内置的，最后是卡上的。编号写错，别人存着的选择会变成另一个，所以在这里核对。"""
+    from catalog.color import CARD
+    numbers, card = [x.number for x in luts], range(CARD, CARD + layout.CARD_LUTS)
+    for x in luts:
+        if x.number in card:
+            raise LutError(f"“{x.name}”的编号 {x.number} 是留给卡上的")
+        if numbers.count(x.number) > 1:
+            raise LutError(f"“{x.name}”的编号 {x.number} 用了不止一次")
+        if not 0 < x.number < 255:      # 连“未选”在内，取值的个数在固件里也是一个字节
+            raise LutError(f"“{x.name}”的编号 {x.number} 不在 1 到 254 之间")
+    missing = {*range(1, max([CARD, *numbers]))} - {*numbers, *card}
+    if missing:
+        raise LutError(f"没有编号为 {min(missing)} 的 LUT：已有的不能去掉，新加的要接着排")
+    return (0, *numbers, *card)
+
+
 def write(out: Path) -> None:
     """生成 luts.h 和 luts.c。"""
     import catalog
-    records, series, first = builtin(), [], 1
+    choices, records, series, first = order(catalog.LUTS), builtin(), [], 1
     for name, group in (*catalog.SERIES, (catalog.T("卡上", "Card"), ())):
         series.append(f'{{ {{ "{name}", "{catalog.english(name)}" }}, {first} }}')
         first += len(group)
@@ -448,6 +468,7 @@ def write(out: Path) -> None:
 #include "layout.h"
 #define LUT_NODES {NODES}u
 #define LUT_BUILTIN {len(records)}u
+#define LUT_CHOICES {len(choices)}u
 #define LUT_SERIES {len(series)}u
 #define LUT_FILE_MAGIC {CARD_MAGIC:#010x}u
 typedef struct {{
@@ -466,9 +487,10 @@ typedef struct {{
 _Static_assert(sizeof(Lut) == {RECORD.size} && sizeof(Lut) % 4 == 0, "与 tools/lut.py 的 RECORD 一致");
 typedef struct {{
     Words name;
-    uint32_t first;                         /* 这一组的第一个是菜单里的第几个取值 */
+    uint32_t first;                         /* 这一组的第一个在菜单里是第几个 */
 }} LutSeries;
-extern const Lut k_luts[LUT_BUILTIN];
+extern const uint8_t k_lut_order[LUT_CHOICES];  /* 菜单里第几个是哪个编号：先是“未选”，再是内置的，最后是存储卡上的 */
+extern const Lut k_luts[LUT_BUILTIN];       /* 按菜单里的次序 */
 extern const LutSeries k_lut_series[LUT_SERIES];    /* 最后一组是存储卡上的 */
 extern const uint16_t k_lut_nodes[LUT_NODES];   /* 每个位置是哪个点：Y | Cb << 4 | Cr << 8，各为 0..8 */
 """
@@ -479,6 +501,7 @@ extern const uint16_t k_lut_nodes[LUT_NODES];   /* 每个位置是哪个点：Y 
         rows.append("    { %d, { %d, %d }, { %d, %d }, { 0 }, { %s } }," % (*r[:5], text))
     source = "\n".join([
         '#include "luts.h"', "const uint16_t k_lut_nodes[LUT_NODES] = { " + ", ".join(str(y | b << 4 | r << 8) for y, b, r in nodes()) + " };",
+        f"const uint8_t k_lut_order[LUT_CHOICES] = {{ {', '.join(map(str, choices))} }};",
         f"const LutSeries k_lut_series[LUT_SERIES] = {{ {', '.join(series)} }};", "const Lut k_luts[LUT_BUILTIN] = {", *rows, "};", ""])
     for name, text in (("luts.h", header), ("luts.c", source)):
         path = out / name

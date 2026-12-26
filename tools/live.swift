@@ -115,7 +115,7 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 var finished = false
 if arguments.count == 7, arguments[0] == "make" {
     Task {
-        do { try await make(Array(arguments[1...])) } catch { fail(error.localizedDescription) }
+        do { try await make(Array(arguments[1...])) } catch { fail("这段视频读不出来，可能没有拷完，或者坏了（系统说：\(error.localizedDescription)）") }
         finished = true
     }
 } else if arguments.count == 3, arguments[0] == "judge" {

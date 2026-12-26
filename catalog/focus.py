@@ -10,11 +10,11 @@ GROUPS = (
     )),
 )
 
-FACE_FOLLOW = Setting("focus.face", T("人脸追焦（实验）", "Face follow"), (
+FACE_FOLLOW = Setting("focus.face", T("人脸追焦（实验）", "Face follow (beta)"), (
     T("录像连续对焦时，人脸框变大变小，镜头马上跟着往前或往后走，不等画面糊透了再找。",
       "Experimental. In video with continuous AF, the lens follows the size of the face box instead of waiting for the picture to go soft."),
-    T("关：原厂。开：人走近、走远、前倾后仰时跟得更紧。细调仍由原厂来做。",
-      "Off: factory. On: keeps up better when people walk or lean toward or away from you."),
-    T("认出人脸才起作用，拍照和手动对焦不变。长焦、大光圈、走得快时，还是会有糊的时候。",
-      "Needs a detected face. Photos and manual focus do not change. Fast moves can still go soft with long, bright lenses.")),
+    T("开：人走近、走远、前倾后仰时跟得更紧。要认出人脸；85mm f/1.8 这类镜头，坐着说话时建议关掉。",
+      "On: keeps up better when people walk or lean. Needs a detected face. With an 85mm f/1.8 or similar, turn it off for sitting and talking."),
+    T("只对松下自家的 L 卡口镜头有用，适马等镜头开了也没有变化。拍照和手动对焦不变。",
+      "Panasonic L-mount lenses only; no effect with Sigma and others, in photos or in manual focus.")),
     needs={ANY: ("face_follow",)})

@@ -22,6 +22,11 @@ void ui_open(void) {
     ui.view = VIEW_MENU;
     ui.cursor = ui.top = 0;
     ui.notice = NOTICE_NONE;
+    if (keep.unknown) { /* 改完文件直接取电池的，看不到“重新读取设置”的结果：头一次打开菜单时说 */
+        ui.lines = keep.unknown;
+        ui_notice(NOTICE_UNKNOWN_LINES);
+        keep.unknown = 0;
+    }
     ui_edited();
     lut_resume(); /* 菜单里写着选了哪个 LUT，画面就该是那个样子 */
     COUNT_UP(opens);

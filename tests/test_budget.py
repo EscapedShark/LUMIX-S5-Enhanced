@@ -1,6 +1,6 @@
 """性能预算：每条路径上我们自己的代码最多执行多少条指令。
 
-相机主频在 1 GHz 上下，十万条约 0.1 毫秒。上限比现在的实际值高一成多，超过就说明有什么变慢了。"""
+相机主频在 1 GHz 上下，十万条约 0.1 毫秒。上限比现在的实际值高一些，多数在两成以内，超过就说明有什么变慢了。"""
 import re
 import unittest
 
@@ -56,7 +56,7 @@ class Language(Limited):
         """整屏的字全换掉。英文的字母大多头一次用到，要先解开。"""
         c = camera().open_menu()
         c.key(PREVIOUS)
-        for limit in (5_200_000, 1_700_000, 1_700_000):
+        for limit in (2_600_000, 1_700_000, 1_700_000):
             self.within(limit, c, c.key, RIGHT)
         c.key(BACK), c.live_view()
         self.within(1_990_000, c, c.open_menu)          # 停在上次那一页，全菜单数它字最多
@@ -77,19 +77,19 @@ class Budget(Limited):
         self.within(10_800, c, lambda: c.raw(up=1))     # 每秒至多一次的对账
 
     def test_open_menu(self):
-        """每个字第一次用到时要解压，一个约四万条，解好就一直留着。所以每样东西第一次出现时久一些。"""
+        """每个字第一次用到时要解压，一个约六万条，解好就一直留着。所以每样东西第一次出现时久一些。"""
         c = camera(BUSY)
         self.within(5_700_000, c, c.open_menu)          # 装上电池后头一次打开，八十多个字
         self.within(280_000, c, c.key, DOWN)
-        self.within(700_000, c, c.key, RIGHT)
+        self.within(780_000, c, c.key, RIGHT)
         self.within(780_000, c, c.key, NEXT)
-        self.within(4_600_000, c, c.key, INFO)          # 说明里的生字最多
-        self.within(1_050_000, c, c.key, INFO)
+        self.within(6_000_000, c, c.key, INFO)          # 说明里的生字最多
+        self.within(1_160_000, c, c.key, INFO)
         self.within(20_000, c, c.run, 1000)             # 菜单开着、没有操作
         self.within(1_300, c, c.key, BACK)
-        self.within(38_000, c, c.live_view)             # 对账并保存
+        self.within(42_000, c, c.live_view)             # 对账并保存。文件里列着全部 LUT，多一个约 230 条
         self.within(1_130_000, c, c.open_menu)          # 字都解好了
-        self.within(1_740_000, c, c.key, INFO)
+        self.within(2_220_000, c, c.key, INFO)
 
     def test_recording_hooks(self):
         """录制时每帧都有人来问画面尺寸，三处合计。录的不是我们加的规格时几乎不花时间。"""

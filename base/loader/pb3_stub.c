@@ -1,4 +1,3 @@
-// RULES-ACTIVE-GLOBAL
 #include <stdint.h>
 #include "s5_mod_abi.h"
 

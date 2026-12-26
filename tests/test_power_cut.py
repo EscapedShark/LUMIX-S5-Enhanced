@@ -13,8 +13,8 @@ from collections import defaultdict
 from pathlib import Path
 
 import catalog
-from tests.camera import BACK, DOWN, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, Camera
-from tests.helpers import NO_SETTINGS, camera, changed, effect, flags, on_card, row_of, settings, settings_file, turn, wrong_glyphs
+from tests.camera import BACK, DOWN, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, Camera, program
+from tests.helpers import NO_SETTINGS, Cards, camera, changed, choose, effect, flags, on_card, row_of, settings, settings_file, turn, wrong_glyphs
 from tests.video import Follower
 from tools import layout, lut
 
@@ -28,9 +28,12 @@ class Sweep:
     files = None                            # 卡上另外的文件
 
     def run_all(self, c):
+        seen = [settings(c)]
         for step in self.steps:
             step(c)
             self.follow(c)
+            seen.append(settings(c))
+        assert all(v in seen for v in self.valid), "没有断电时，也没有走到过其中的某一种设置"
 
     def booted(self, c):
         """刚开机，我们的程序还没有轮到。"""
@@ -186,14 +189,14 @@ class Leaving(Sweep, unittest.TestCase):
 
 
 class Leaving50(Leaving):
-    """正用着 21:9 50p：走的是 PAL 那张表，原厂关掉以后退到逐像素，不是换成 1080p。"""
+    """正用着 21:9 50p：走的是 PAL 那张表，原厂关掉以后退到 APS-C，不是换成 1080p。"""
     QUALITY = 0x8C
 
 
 class Colouring(Sweep, unittest.TestCase):
     """用着卡上的 LUT：换一个，改强度，关上再打开，再重新读取设置（连同 LUT 文件）。"""
     files = {layout.LUT_FILE: lut.card_file([(f"L{n}", lut.Lut.unpack(raw)) for n, raw in enumerate(lut.builtin()[:3])])}
-    CARD = len(catalog.LUTS) + 1
+    CARD = catalog.color.CARD
     valid = tuple({**BEFORE, "color.on": on, "color.lut": value, "color.strength": part}
                   for on, value, part in ((1, CARD, 0), (1, CARD + 1, 0), (1, CARD + 1, 1), (0, CARD + 1, 1)))
     start = classmethod(lambda S: camera(S.valid[0], files=S.files).open_menu())
@@ -234,11 +237,94 @@ class Loading(Sweep, unittest.TestCase):
         assert changed(c) == set(), "没有载入完时，不会再有人来收尾，原厂内存一个字节都不能动"
 
 
+class LoadingFromTheOther(Loading):
+    """这张卡上的主程序坏了，用的是另一张上的；那张上没有设置，要从这张补过去。"""
+    def start(self):
+        broken = bytearray(program())
+        broken[layout.SEGMENT + 5000] ^= 1
+        c = Camera({"S5X.TXT": settings_file(EVERYTHING), layout.PROGRAM_FILE: bytes(broken)})
+        c.card["B"][layout.PROGRAM_FILE] = program()
+        return c
+
+    def check(self, c):
+        super().check(c)
+        assert not c.loaded() or on_card(c.card["B"]) == EVERYTHING, "没有补过去"
+
+
 class Resetting(Sweep, unittest.TestCase):
     """恢复默认。"""
     start = staticmethod(lambda: camera(BOTH).open_menu())
-    steps = (device("reset"), lambda c: c.key(OK), lambda c: c.key(OK), lambda c: c.key(BACK), lambda c: c.live_view())
+    steps = (device("reset"), lambda c: c.key(OK), lambda c: c.run(600), lambda c: c.key(OK), lambda c: c.key(BACK), lambda c: c.live_view())
     valid = (BOTH, NO_SETTINGS)
+
+
+class Owing(Sweep, unittest.TestCase):
+    """程序所在的卡写不进，先存到另一张；后来写得进了，再补上。停在哪一步，都记得还欠着。"""
+    valid = (BEFORE, FIRST)
+    steps = (lambda c: c.key(DOWN), lambda c: c.key(RIGHT), lambda c: c.key(BACK), lambda c: c.live_view(),
+             lambda c: setattr(c.cards, "locked", ""), lambda c: c.tick(10_100), lambda c: c.live_view())
+
+    def start(self):
+        c = camera(BEFORE).open_menu()
+        c.cards = Cards(c, "A")
+        return c
+
+    def check(self, c):
+        """开机后那张卡还是写不进：另一张上有现在的设置，而且不说已经存好。然后才写得进。"""
+        cards = Cards(c, "A")
+        c.restart()
+        c.stock_frame()
+        c.tick(6000)
+        c.live_view()
+        now = settings(c)
+        assert on_card(c.card["A"]) == now or flags(c)["unsaved"] and on_card(c.card["B"]) == now, "哪张卡上都没有，或者忘了还欠着"
+        cards.locked = ""
+        super().check(c)
+
+
+class Tearing(Sweep, unittest.TestCase):
+    """备份写成了，TXT 写到一半出错；过一阵补写，还是一半出错；再以后才写得进。停在哪一步，那张卡上都有一份完整的。"""
+    ALL = [("A", layout.SETTINGS_BACKUP), ("A", layout.SETTINGS_FILE)]
+    valid = (BEFORE, FIRST)
+    steps = (lambda c: c.key(DOWN), lambda c: c.key(RIGHT), lambda c: c.key(BACK), lambda c: c.live_view(),
+             lambda c: setattr(c.cards, "half", Tearing.ALL), lambda c: c.tick(10_100), lambda c: c.live_view(),
+             lambda c: setattr(c.cards, "half", ()), lambda c: c.tick(10_100), lambda c: c.live_view())
+
+    def start(self):
+        c = camera(BEFORE).open_menu()
+        c.cards = Cards(c, half=self.ALL[1:])
+        return c
+
+    def check(self, c):
+        assert on_card(c.card["A"]) in self.valid, "两份都不完整"
+        super().check(c)
+
+
+class Choosing(Sweep, unittest.TestCase):
+    """欠着程序所在的卡，插回来时上面的 S5X.TXT 已经在电脑上改过，用户选“重新读取设置”。停在哪一步，那个文件都没有被盖掉。"""
+    EDIT = {**BEFORE, "video.nr3d_off": 1}
+    valid = (FIRST, EDIT)
+    steps = (lambda c: c.live_view(), lambda c: turn(c, "reload", times=0), lambda c: c.key(OK), lambda c: c.key(BACK), lambda c: c.live_view())
+
+    def start(self):
+        c = camera(BEFORE)
+        card = c.card.pop("A")
+        turn(c, "video.unlimited").key(BACK)
+        c.live_view()
+        c.card["A"] = {**card, layout.SETTINGS_BACKUP: card[layout.SETTINGS_FILE], layout.SETTINGS_FILE: settings_file(self.EDIT)}
+        c.tick(10_100)
+        return c
+
+    def check(self, c):
+        c.restart()
+        c.stock_frame()
+        c.tick(6000)
+        c.live_view()
+        assert c.card["A"][layout.SETTINGS_FILE] == settings_file(self.EDIT), "用户改的被盖掉了"
+        assert settings(c) == self.EDIT or flags(c)["unsaved"] and on_card(c.card["B"]) == settings(c) == FIRST, "没有留住相机里的那份"
+        choose(c, "reload").key(BACK)
+        assert settings(c) == self.EDIT, "用不上用户改的"
+        super().check(c)
 
 
 if __name__ == "__main__":

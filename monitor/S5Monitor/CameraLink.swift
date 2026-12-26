@@ -21,7 +21,7 @@ final class CameraLink: NSObject {
         let name = "ICEnumerationPrioritizeTethering", everywhere = UnsafeMutableRawPointer(bitPattern: -2)      // 在所有已载入的库里找
         return dlsym(everywhere, name) == nil ? nil : [ICSessionOptions(rawValue: name): true]
     }()
-    private static let skipped = "优先联机，不看存储卡", forbidden = "没有控制相机的许可。到“设置 → S5 监视器”里打开，再回来。"
+    private static let skipped = "优先联机，不看存储卡", forbidden = "没有控制相机的许可。到手机的“设置 → App → S5 监视器”里打开（iOS 17 是“设置 → S5 监视器”），再回来。"
 
     private let browser = ICDeviceBrowser()
     private let change: (Change) -> Void
@@ -29,6 +29,7 @@ final class CameraLink: NSObject {
     private let second: Double          // 测试里调快
     private var camera: ICCameraDevice?
     private var storage: ICDevice?      // 看见的只是一张存储卡
+    private var wire: Wire?             // 交出去的那条连线
     private var allowed = true          // 用户没有拒绝控制相机
     private var handedOver = false
     private var plain = false, good: Bool?      // 这一次是不是照系统平常的办法打开的；哪种办法出过画面
@@ -134,6 +135,7 @@ final class CameraLink: NSObject {
         refusals = 0
         note("相机准备好了（\(why)）。它会：\(device.capabilities.joined(separator: "、"))")
         let wire = Wire(second: second, note: note) { block, data, done in device.requestSendPTPCommand(block, outData: data, completion: done) }
+        self.wire = wire
         change(.ready(wire, device.name ?? "相机"))
         return true
     }
@@ -151,11 +153,11 @@ extension CameraLink: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) { onMain { self.heard(eventData) } }
 
     private func saw(_ device: ICDevice) {
-        let name = device.name ?? "没有名字"
-        note("看见设备：\(name)，编号 \(String(device.usbVendorID, radix: 16)):\(String(device.usbProductID, radix: 16))，方式 \(device.transportType ?? "?")")
+        let name = device.name ?? "没有名字", maker = Int(device.usbVendorID)
+        // 记录会发给别人看，别的设备叫什么（常常带着人名）不写进去。存储卡没有厂商编号，名字留着：相机选成了 PC(Storage) 却没有认出来时，要靠它查。
+        note("看见设备：\([0, Lumix.maker].contains(maker) ? name : "别的设备")，编号 \(String(maker, radix: 16)):\(String(device.usbProductID, radix: 16))，方式 \(device.transportType ?? "?")")
         // 别的设备也会列出来，例如插在 Mac 上的 iPhone、读卡器。
-        let ours = Int(device.usbVendorID) == Lumix.maker || name.hasPrefix("DC-") || name.localizedCaseInsensitiveContains("lumix") || name.localizedCaseInsensitiveContains("panasonic")
-        guard ours, camera == nil, let found = device as? ICCameraDevice else { return }
+        guard maker == Lumix.maker || Lumix.named(name), camera == nil, let found = device as? ICCameraDevice else { return }
         guard allowed else { return change(.problem(Self.forbidden)) }
         if found.transportType == ICDeviceTransport.transportTypeMassStorage.rawValue {
             storage = found             // 相机选成了 PC(Storage)，或者只是 Mac 的读卡器里插着它的卡：系统给的信息一样，分不出来
@@ -178,6 +180,7 @@ extension CameraLink: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         camera = nil
         handedOver = false
         turn += 1                       // 正在开的那次作废，不然过 10 秒会说相机没有答应
+        wire?.cut()
         change(.gone)
     }
 
@@ -214,6 +217,7 @@ extension CameraLink: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         note("会话\(ours ? "已关闭" : "自己关了")\(error.map { "：\($0)" } ?? "")")
         guard !ours else { return }
         handedOver = false
+        wire?.cut()
         change(.closed)
     }
 

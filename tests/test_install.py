@@ -2,6 +2,7 @@
 import hashlib
 import json
 import io
+import plistlib
 import struct
 import tempfile
 import unittest
@@ -21,6 +22,11 @@ def base_identity(variant=2, abi=4, version=0x010101, loader_size=0x870,
     head = struct.pack("<8I", 0x56423553, abi, version, variant, caps,
                        loader_size, loader_crc, 0) + b"AIO-v1.1.1-BETA".ljust(24, b"\0")
     return head + struct.pack("<2I", zlib.crc32(head) & 0xFFFFFFFF, 0)
+
+
+def mounted_at(volume: Path) -> bytes:
+    """diskutil info 的回答。"""
+    return plistlib.dumps({"MountPoint": str(volume)})
 
 
 def put_words(memory, address, raw):
@@ -249,8 +255,16 @@ class Unlock(unittest.TestCase):
         with self.assertRaises(install.SetupError) as caught:
             install.unlock(link)
         self.assertIn("解锁写入中断", str(caught.exception))
-        self.assertIn("关闭相机再开机", str(caught.exception))
+        self.assertIn("取出电池", str(caught.exception))
         self.assertTrue(link.writes)
+
+    def test_stopped_half_way(self):
+        """按了 Ctrl-C：相机的内存可能已经改了一部分，要说的和出错时一样。"""
+        link = FakeLink()
+        with mock.patch.object(link, "write_u16_rmw", side_effect=[(0, 0)] * 6 + [KeyboardInterrupt]), self.assertRaisesRegex(install.SetupError, "停在一半.*不要执行版本更新.*取出电池"):
+            install.unlock(link)
+        with mock.patch.object(install, "inspect", side_effect=[install.inspect(link), KeyboardInterrupt]), self.assertRaisesRegex(install.SetupError, "还没有检查.*不要执行版本更新.*取出电池"):
+            install.unlock(link)
 
 
 class CardInstall(unittest.TestCase):
@@ -277,7 +291,7 @@ class CardInstall(unittest.TestCase):
                 "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 64_000_000_000,
                 "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
             }),
-            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or b""),
+            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
             mock.patch.object(card, "BACKUP_ROOT", self.backup),
         ]
         for patched in self.patches:
@@ -298,7 +312,7 @@ class CardInstall(unittest.TestCase):
         self.assertFalse((self.volume / "S5_BASE.NEW").exists())
         self.assertFalse((self.volume / "S5_MOD.NEW").exists())
         self.assertEqual(self.disk_calls, [("unmount", "disk-test"), ("mount", "readOnly", "disk-test"),
-                                           ("unmount", "disk-test")])
+                                           ("info", "-plist", "disk-test"), ("unmount", "disk-test")])
         backups = {p.name for p in next(self.backup.iterdir()).iterdir()}
         self.assertEqual(backups, {"S5_MOD.BIN", "S5___V30.bin", "S5X.TXT"})
         self.assertEqual(info["volume_uuid"], "uuid-test")
@@ -383,6 +397,15 @@ class CliFlow(unittest.TestCase):
         self.assertIn("解锁已回读确认", output)
         self.assertIn("不要关机", output)
 
+    def test_it_is_already_unlocked(self):
+        """解锁以后又运行一次：直接叫人去更新，不说又要写。"""
+        fake = FakeLink()
+        install.unlock(fake)
+        writes = len(fake.writes)
+        for args in ([], ["--apply"]):
+            code, output = self.call(fake, args, lambda: {})
+            self.assertEqual((code, len(fake.writes), "固件更新" in output, "开始写入" in output, "./s5 unlock --apply" in output), (0, writes, True, False, False), output)
+
     def test_a_compatible_base_does_not_need_unlock(self):
         fake = FakeLink()
         fake.memory[0x870F8000] = 0xE92D
@@ -413,7 +436,7 @@ class RescueCard(unittest.TestCase):
                 "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 1,
                 "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
             }),
-            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or b""),
+            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
         ):
             patched.start()
             self.addCleanup(patched.stop)
@@ -427,7 +450,7 @@ class RescueCard(unittest.TestCase):
         self.assertEqual((self.volume / "S5X.TXT").read_bytes(), b"settings")
         self.assertEqual((self.volume / "DCIM/photo.jpg").read_bytes(), b"photo")
         self.assertFalse((self.volume / "MC801.NEW").exists())
-        self.assertEqual([call[0] for call in self.disk_calls], ["unmount", "mount", "unmount"])
+        self.assertEqual([call[0] for call in self.disk_calls], ["unmount", "mount", "info", "unmount"])
         self.assertIn("MC801.upd", lines[1])
 
     def test_wrong_official_image_is_refused_before_writing(self):

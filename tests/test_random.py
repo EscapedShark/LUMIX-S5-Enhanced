@@ -60,10 +60,14 @@ class Pair:
     def step(self):
         r, view = self.rnd, self.b.ui()["view"]
         x = r.random()
+        if view == CONFIRM and not self.troubled:
+            self.both("等 600", lambda c: c.run(600))       # 确认页出来半秒后才能确认，两台上屏有先后
         if view == OFF and x < 0.5:
             self.both("打开", lambda c: c.open_menu())
         elif x < 0.62:
             key = INFO if view == HELP and r.random() < 0.5 else r.choice(KEYS)
+            if view == CONFIRM and key == OK and self.troubled:
+                return                          # 确认页还没画出来时，按设计不能确认
             self.both(f"键 {key}", lambda c: c.key(key))
         elif x < 0.80:
             if self.troubled:

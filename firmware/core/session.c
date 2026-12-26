@@ -14,7 +14,9 @@ static void start_over(void) {
     if (keep.boot != (uint32_t)NOT_YET) COUNT_UP(restarts);
     ui_restarted();
     lut_resume();
-    keep.save_failed = 0; /* 也许换过卡，马上再试 */
+    /* 卡也许换过，也许拿到电脑上改过：两张都马上再试，写以前先看。另一张没写进的，用户多半就是关机去看它，开机还要接着提醒 */
+    keep.save_failed = keep.behind ? SAVE_OTHER : keep.unsaved ? SAVE_LATE : 0;
+    keep.spare = SPARE_NOT_TRIED;
     features_apply();
 }
 

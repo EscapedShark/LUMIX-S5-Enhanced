@@ -1,19 +1,25 @@
 """LUT：换算是否准确；钩子是否只改该改的；最后写进硬件寄存器的是不是我们要的。
 准备参数和写寄存器的都是真实的原厂代码，只有寄存器由模型扮演。"""
+import functools
 import re
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 from unicorn import UC_HOOK_MEM_WRITE
 
 import catalog
-from tests import helpers
-from tests.camera import BACK, DOWN, LEFT, OK, RIGHT, SCRATCH, UP, VAR, info
-from tests.helpers import INDEX, effect, settings, texts, turn
-from tools import layout, lut, lut_check, stock, thumb
+from tests import camera as model, helpers
+from tests.camera import BACK, DOWN, LEFT, OK, RIGHT, UP, VAR, Camera, info
+from tests.helpers import effect, settings, texts, turn
+from tools import base, layout, lut, lut_check, stock, thumb
 
 STAGE = 0x065251C0
 PHOTO, VIEW = 0, 1
@@ -25,10 +31,11 @@ COPY, MOVE, CLEAR = 0x066C259C, 0x066C22B4, 0x066C261C
 SETTINGS, OUT, CUSTOM = 0x0B700000, 0x0B710000, 0x0B720000
 REGISTERS = 0x7C180000, 0x20000
 V_LOG, HLG, MONO, NO_FILTER, BYTES = 0x0A, (0x0C, 0x11, 0x17), 3, 0x16, 16 + 4 * lut.NODES + 8
-CARD = 1 + len(catalog.LUTS)                        # “卡上 1”的取值
+NUMBERS = [item.number for item in catalog.LUTS]    # 内置的编号，按菜单里的次序
+CARD = catalog.color.CARD                           # “卡上 1”的编号
 STYLE = {n: V_LOG if item.vlog else 0 for n, item in enumerate(catalog.LUTS)}
-RESTORE = next(n + 1 for n, item in enumerate(catalog.LUTS) if item.vlog)      # “V-Log 还原”
-LAST = len(catalog.LUTS)                            # 最后一个内置的，也是给 V-Log 用的
+RESTORE = next(item.number for item in catalog.LUTS if item.vlog)      # “V-Log 还原”
+LAST = NUMBERS[-1]                                  # 最后一个内置的，也是给 V-Log 用的
 ON = {"color.on": 1}
 FOOT = 574                                          # 后屏上，底部那行提示从哪里开始
 
@@ -39,8 +46,14 @@ def camera(values=None, *args, **kw):
 
 
 def record(n: int) -> lut.Lut:
+    """菜单里第 n 个内置 LUT 换算好的数据，从 0 数起。"""
     step = 4 + lut.RECORD.size
     return lut.Lut.unpack(lut.STORE.read_bytes()[n * step + 4:(n + 1) * step])
+
+
+def place(number: int, lang=0) -> str:
+    """屏幕下方写的“哪一组、第几个/共几个”。"""
+    return next(f"{catalog.english(name) if lang else name} {at}/{len(group)}" for name, group in catalog.SERIES for at, x in enumerate(group, 1) if x.number == number)
 
 
 def cube(look, n=17, title="") -> str:
@@ -142,7 +155,7 @@ class Convert(unittest.TestCase):
 
     def test_photo_and_video_give_the_same_colour(self):
         """两份表的系数不同，但同一个颜色应当得到同一个结果。用错一份，饱和的颜色会明显不同。"""
-        photo, video = record(0).tables
+        photo, video = record(NUMBERS.index(1)).tables      # 富士 CC。改得温和的 LUT 用错了也差不多，测不出来
         def far(a, b, m, n): return max(max(abs(x - y) for x, y in zip(lut.simulate(*a.words(0), m, c), lut.simulate(*b.words(0), n, c))) * 255 for c in COLORS)
         COLORS = [(0.8, 0.2, 0.2), (0.2, 0.7, 0.3), (0.2, 0.3, 0.8), (0.8, 0.7, 0.2), (0.75, 0.55, 0.45), (0.5, 0.5, 0.5)]
         self.assertLess(far(photo, video, *lut.MATRIX), 8)
@@ -257,10 +270,10 @@ class Real(unittest.TestCase):
 
     def test_the_hardware_gets_exactly_the_table_of_the_converter(self):
         """每个内置 LUT、每档强度：固件算出来的、经原厂代码写进寄存器的，与电脑端模拟误差时用的完全相同。"""
-        c = self.camera({"color.lut": 1})
+        c = self.camera({"color.lut": NUMBERS[0]})
         for n, item in enumerate(catalog.LUTS):
             for strength in range(4) if n in (0, 2, 9) else (0,):
-                c = self.camera({"color.lut": n + 1, "color.strength": strength}) if n or strength else c
+                c = self.camera({"color.lut": item.number, "color.strength": strength}) if n or strength else c
                 for which in (PHOTO, VIEW):
                     kind, words = record(n).tables[which].words(strength)
                     got = self.stage(c, which, frame(which, STYLE[n]))
@@ -380,7 +393,7 @@ class Choose(unittest.TestCase):
         return struct.unpack(f"<{lut.NODES}I", c.read(OUT + 16, 4 * lut.NODES)) if c.r32(OUT + 12) == 7 else None
 
     def expected(self, value, strength=0, which=VIEW, luts=None):
-        source = record(value - 1) if value < CARD else luts[value - CARD]
+        source = record(NUMBERS.index(value)) if value in NUMBERS else luts[value - CARD]
         return source.tables[which].words(strength)[1]
 
     def luts(self, *numbers): return [record(n) for n in numbers]
@@ -409,12 +422,20 @@ class Choose(unittest.TestCase):
         c = camera({"color.on": 1})
         self.assertIsNone(self.words(c), "开着但还没有选")
 
+    def test_the_help_names_the_view_assist_as_the_camera_does(self):
+        """相机自己的 V-Log 查看也开着，屏幕和 HDMI 上会转换两次。说明里要写，叫法和原厂菜单里的一字不差，用户才找得到。"""
+        about, menus = next(s for s in catalog.SETTINGS if s.key == "color.on").help, base.osdover()
+        for text, name, items in (("".join(about), "LUT查看助手", ("(监视器)", "(HDMI)")), (" ".join(map(catalog.english, about)), "LUT View Assist", (" (Monitor)", " (HDMI)"))):
+            self.assertIn(name, text)
+            for item in items:
+                self.assertIn(f"{name}{item}\0".encode("utf-16-le"), menus)
+
     def test_choosing_while_switched_off_changes_nothing(self):
         c = turn(camera({}), "color.lut", times=3)
         c.key(DOWN), c.key(RIGHT)
-        self.assertEqual((settings(c)["color.lut"], settings(c)["color.strength"], self.words(c)), (3, 1, None))
+        self.assertEqual((settings(c)["color.lut"], settings(c)["color.strength"], self.words(c)), (NUMBERS[2], 1, None))
         c.key(UP), c.key(UP), c.key(RIGHT)
-        self.assertEqual(self.words(c), self.expected(3, 1), "打开时，用的是先前选好的")
+        self.assertEqual(self.words(c), self.expected(NUMBERS[2], 1), "打开时，用的是先前选好的")
 
     def test_a_settings_file_from_before_the_switch(self):
         """旧版存下的设置里没有开关这一行：LUT 不套，选过的还记着。"""
@@ -431,32 +452,32 @@ class Choose(unittest.TestCase):
         c.key(LEFT), c.key(DOWN)
         self.assertEqual(self.foot(c), off := "“LUT 开关”还没有打开")
         c.key(RIGHT)
-        self.assertEqual(self.foot(c), f"富士 1/3    {off}")
+        self.assertEqual(self.foot(c), f"{place(NUMBERS[0])}    {off}")
         c.key(DOWN)
         self.assertEqual(self.foot(c), off, "改强度时也要提醒")
         self.assertEqual(self.red(c), 0)
 
     def test_the_menu_changes_the_picture_at_once(self):
-        c = turn(camera(ON), "color.lut", times=1)
-        self.assertEqual(self.words(c), self.expected(1))
+        c, (first, second) = turn(camera(ON), "color.lut", times=1), NUMBERS[:2]
+        self.assertEqual(self.words(c), self.expected(first))
         c.key(RIGHT)
-        self.assertEqual(self.words(c), self.expected(2))
+        self.assertEqual(self.words(c), self.expected(second))
         c.key(DOWN), c.key(RIGHT), c.key(RIGHT)
-        self.assertEqual(self.words(c), self.expected(2, strength=2))
-        self.assertEqual(self.words(c, PHOTO), self.expected(2, strength=2, which=PHOTO))
+        self.assertEqual(self.words(c), self.expected(second, strength=2))
+        self.assertEqual(self.words(c, PHOTO), self.expected(second, strength=2, which=PHOTO))
 
     def test_empty_slots_are_skipped(self):
-        for card, last in (({}, CARD - 1), (self.card(3, 4), CARD + 1)):
+        for card, there in (({}, NUMBERS), (self.card(3, 4), [*NUMBERS, CARD, CARD + 1])):
             c = turn(camera({}, files=card), "color.lut", times=0)
             c.key(LEFT)
-            self.assertEqual(settings(c)["color.lut"], last)
+            self.assertEqual(settings(c)["color.lut"], there[-1])
             seen = []
-            for _ in range(last + 1):
+            for _ in range(len(there) + 1):
                 c.key(RIGHT)
                 seen.append(settings(c)["color.lut"])
-            self.assertEqual(seen, [*range(1, last + 1), 1], "选过以后，不再回到“未选”")
+            self.assertEqual(seen, [*there, there[0]], "选过以后，不再回到“未选”")
             c.key(LEFT)
-            self.assertEqual(settings(c)["color.lut"], last)
+            self.assertEqual(settings(c)["color.lut"], there[-1])
 
     def test_luts_from_the_card(self):
         made = self.luts(3, 9)
@@ -569,8 +590,8 @@ class Choose(unittest.TestCase):
         """抄到一半，别的核心连换了两次 LUT，改写的正是这一份：不能把两张表拼在一起，标志也要是新表的。"""
         names, size = info()["symbols"], info()["sizes"]["g_ready"]
         for left_unfinished in (False, True):
-            c = turn(camera({"color.lut": 1}), "color.lut", times=0)
-            later = turn(camera({"color.lut": 1}), "color.lut", times=2)                # 同样的操作，再多换两次
+            c = turn(camera({"color.lut": NUMBERS[0]}), "color.lut", times=0)
+            later = turn(camera({"color.lut": NUMBERS[0]}), "color.lut", times=2)       # 同样的操作，再多换两次
             self.assertEqual(c.r32(names["g_using"]), later.r32(names["g_using"]), "又轮到了同一份")
             copied = []
 
@@ -588,7 +609,7 @@ class Choose(unittest.TestCase):
             if left_unfinished:
                 self.assertEqual((c.r32(OUT + 12), c.r8(OUT + 8)), (0, 0), "没有完整的表，这一帧照原厂的")
             else:
-                self.assertEqual(struct.unpack(f"<{lut.NODES}I", c.read(OUT + 16, 4 * lut.NODES)), self.expected(3))
+                self.assertEqual(struct.unpack(f"<{lut.NODES}I", c.read(OUT + 16, 4 * lut.NODES)), self.expected(NUMBERS[2]))
                 self.assertEqual((c.r32(OUT + 12), c.r8(OUT + 8)), (7, record(2).tables[VIEW].words(0)[0]))
                 self.assertGreater(len(copied), lut.NODES + 200)
 
@@ -611,6 +632,14 @@ class Choose(unittest.TestCase):
         self.assertEqual(self.words(c), self.expected(CARD, luts=self.luts(5)))
         self.assertEqual(c.ui()["notice"], 5, "仍然要说设置没有读到")
 
+    def test_reading_again_while_the_card_is_out(self):
+        """什么都读不到：设置保持原样，已经读进来的 LUT 也留着，不然画面上的颜色没了，卡插回来也不恢复。"""
+        for other in ({}, self.card(5)):
+            c = turn(camera({"color.lut": CARD}, files=self.card(3)), "reload", times=0)
+            c.card = {"B": other}
+            c.key(7)
+            self.assertEqual((c.ui()["notice"], self.words(c)), (5, self.expected(CARD, luts=self.luts(3))))
+
     def test_a_camera_that_refuses_long_reads(self):
         full = {layout.LUT_FILE: lut.card_file([(f"L{n}", record(n)) for n in range(layout.CARD_LUTS)])}
         for files, count in ((self.card(3), 1), (full, layout.CARD_LUTS)):
@@ -618,18 +647,18 @@ class Choose(unittest.TestCase):
             self.assertEqual(c.diag("lut_card"), count)
 
     def test_not_during_recording(self):
-        c = turn(camera({"color.lut": 1}), "color.lut", times=0)
+        c = turn(camera({"color.lut": NUMBERS[0]}), "color.lut", times=0)
         c.w8(VAR["recording"], 1)
         c.key(RIGHT)
-        self.assertEqual(self.words(c), self.expected(1), "录像中改的，录完才换")
+        self.assertEqual(self.words(c), self.expected(NUMBERS[0]), "录像中改的，录完才换")
         c.w8(VAR["recording"], 0)
         c.run(200)
-        self.assertEqual(self.words(c), self.expected(2))
+        self.assertEqual(self.words(c), self.expected(NUMBERS[1]))
 
     def test_switching_on_during_a_recording(self):
         """录像中打开开关，录完才套上。这期间屏幕下方不能说成“还没有选”；真没有选、卡上没有，还是要说。"""
         hint = self.foot(camera({}).open_menu())
-        for value, on_the_switch, on_the_lut, red in ((5, hint, "柯达 2/3    左右 换一个    SET 换一组", 0), (0, none := "还没有选 LUT，请先选一个", none, 0),
+        for value, on_the_switch, on_the_lut, red in ((5, hint, f"{place(5)}    左右 换一个    SET 换一组", 0), (0, none := "还没有选 LUT，请先选一个", none, 0),
                                                       (CARD, gone := "存储卡上没有这个 LUT，请换一个", gone, 1)):
             c = turn(camera({"color.on": 0, "color.lut": value}), "color.on", times=0)
             c.w8(VAR["recording"], 1)
@@ -643,8 +672,8 @@ class Choose(unittest.TestCase):
 
     def test_the_menu_speaks_of_the_new_choice(self):
         """录像中换 LUT：画面录完才换，菜单说的是新选的这个，不能把旧的那个的毛病安到它头上；反过来，新选的不合适也要马上说。"""
-        WAITING = "正在录像，停止后生效"
-        for style, before, after, wrong in ((0, RESTORE, 1, False), (V_LOG, RESTORE, 1, True), (0, 1, 2, False), (V_LOG, 1, 2, True)):
+        WAITING, (first, second) = "正在录像，停止后生效", NUMBERS[:2]
+        for style, before, after, wrong in ((0, RESTORE, first, False), (V_LOG, RESTORE, first, True), (0, first, second, False), (V_LOG, first, second, True)):
             c = camera({"color.lut": before, "color.strength": 3})
             self.build(c, style)
             turn(c, "color.lut", times=0)
@@ -686,7 +715,7 @@ class Choose(unittest.TestCase):
         self.build(c, 0, table=0x17)
         turn(c, "color.on", times=2)
         c.key(DOWN), c.key(RIGHT)
-        self.assertEqual(self.foot(c), "富士 1/3    左右 换一个    SET 换一组")
+        self.assertEqual(self.foot(c), f"{place(NUMBERS[0])}    左右 换一个    SET 换一组")
 
     def test_a_take_without_the_lut_is_not_called_in_effect(self):
         """按 Fn 看着原来的颜色时开始录像：这一段录的是原来的颜色，打开菜单要说清楚；录完就恢复，不用关菜单。"""
@@ -695,14 +724,14 @@ class Choose(unittest.TestCase):
         self.assertEqual(c.loader("ldr_fn_lut_handler"), 1)
         c.w8(VAR["recording"], 1)
         turn(c, "color.on", times=0)
-        for place in ("", "柯达 1/3    "):
-            self.assertEqual((self.words(c), self.foot(c), "已生效" in texts(c), self.red(c)), (None, f"{place}按过 Fn，这一段没有套 LUT", False, 0))
+        for where in ("", f"{place(4)}    "):
+            self.assertEqual((self.words(c), self.foot(c), "已生效" in texts(c), self.red(c)), (None, f"{where}按过 Fn，这一段没有套 LUT", False, 0))
             c.key(DOWN)
         c.key(UP)
         c.w8(VAR["recording"], 0)
         c.run(300)                                          # 没有人按键
         self.assertEqual(self.words(c), self.expected(4))
-        self.assertEqual(("已生效" in texts(c), self.foot(c)), (True, "柯达 1/3    左右 换一个    SET 换一组"))
+        self.assertEqual(("已生效" in texts(c), self.foot(c)), (True, f"{place(4)}    左右 换一个    SET 换一组"))
 
     def test_fn_key_shows_the_original_for_a_while(self):
         c = camera({"color.lut": 4})
@@ -754,10 +783,10 @@ class Choose(unittest.TestCase):
                 c.key(DOWN)
             self.assertEqual(self.red(c, FOOT), 0, "光标移到别的行，下方就是平常的按键提示")
         self.assertEqual(len(set(why.values())), 4, "四种原因各说各的")
-        for values, style, table, says in (({"color.on": 0}, 0, 0, "Fuji 1/3    Apply LUT is off"), ({"color.lut": 0}, 0, 0, "No LUT chosen yet. Pick one first"),
+        for values, style, table, says in (({"color.on": 0}, 0, 0, f"{place(1, lang=1)}    Apply LUT is off"), ({"color.lut": 0}, 0, 0, "No LUT chosen yet. Pick one first"),
                                            ({}, V_LOG, 0, "Photo Style is V-Log: pick a V-Log LUT"), ({"color.lut": RESTORE}, 0, 0, "This LUT needs Photo Style V-Log"),
-                                           ({}, 0x0C, 0, "No LUT with HLG. Change Photo Style"), ({}, MONO, 0x17, "Turn off Filter Effect first"),
-                                           ({"color.lut": CARD}, 0, 0, "This LUT is not on the card. Pick another"), ({}, 0, 0, "Fuji 1/3    ◀▶ Change    SET Next group")):
+                                           ({}, 0x0C, 0, "HLG: change Photo Style or turn off HLG Photo"), ({}, MONO, 0x17, "Turn off Filter Effect first"),
+                                           ({"color.lut": CARD}, 0, 0, "This LUT is not on the card. Pick another"), ({}, 0, 0, f"{place(1, lang=1)}    ◀▶ Change    SET Next group")):
             c = camera({"color.lut": 1, "ui.language": 1, **values})
             self.build(c, style, table)
             self.assertEqual(self.foot(turn(c, "color.lut", times=0)), says)
@@ -765,18 +794,15 @@ class Choose(unittest.TestCase):
 
     def test_set_jumps_from_series_to_series(self):
         """有几十个 LUT：左右一个一个换，SET 跳到下一组的第一个，最后回到第一组。卡上的算最后一组，没有就跳过。"""
-        firsts, at = [], 1
-        for name, group in catalog.SERIES:
-            firsts.append(at)
-            at += len(group)
-        for files, jumps in (({}, [*firsts, 1]), (self.card(2), [*firsts, CARD, 1])):
+        firsts = [group[0].number for _, group in catalog.SERIES]
+        for files, jumps in (({}, [*firsts, firsts[0]]), (self.card(2), [*firsts, CARD, firsts[0]])):
             c, feet = turn(camera(ON, files=files), "color.lut", times=0), set()
             for want in jumps:
                 c.key(OK)
                 self.assertEqual(settings(c)["color.lut"], want)
                 feet.add(self.foot(c))
             self.assertEqual(len(feet), len(jumps) - 1, "下方写着现在是哪一组、第几个")
-            for key, want in ((RIGHT, 2), (RIGHT, 3), (LEFT, 2), (OK, firsts[1]), (LEFT, firsts[1] - 1), (OK, firsts[1])):
+            for key, want in ((RIGHT, NUMBERS[1]), (RIGHT, NUMBERS[2]), (LEFT, NUMBERS[1]), (OK, firsts[1]), (LEFT, catalog.SERIES[0][1][-1].number), (OK, firsts[1])):
                 c.key(key)
                 self.assertEqual(settings(c)["color.lut"], want)
 
@@ -784,7 +810,7 @@ class Choose(unittest.TestCase):
         c = turn(camera({"color.lut": CARD}), "color.lut", times=0)
         self.assertEqual((self.red(c) > 50, self.red(c, FOOT) > 50), (True, True))
         c.key(OK)
-        self.assertEqual((settings(c)["color.lut"], self.red(c)), (1, 0))
+        self.assertEqual((settings(c)["color.lut"], self.red(c)), (NUMBERS[0], 0))
 
     def test_v_log_luts_are_never_weakened(self):
         """只还原 25%，画面还是灰的，看着就像没有生效。普通 LUT 用过的强度会留着，所以这里不看它。"""
@@ -828,7 +854,8 @@ class Choose(unittest.TestCase):
 
     def test_a_card_not_read_again_yet_is_not_called_missing(self):
         """读到一半关机，再开机后、补读之前打开菜单：画面还套着原来的，不能说它不在卡上，它配哪种格调也还记得。"""
-        for number, style, says in ((3, 0, None), (3, V_LOG, "格调是 V-Log，请选“V-Log”开头的"), (RESTORE - 1, V_LOG, None), (RESTORE - 1, 0, "这个 LUT 只用于 V-Log，请先换格调")):
+        restore = NUMBERS.index(RESTORE)
+        for number, style, says in ((3, 0, None), (3, V_LOG, "格调是 V-Log，请选给 V-Log 做的 LUT"), (restore, V_LOG, None), (restore, 0, "这个 LUT 只用于 V-Log，请先换格调")):
             c = camera({"color.lut": CARD}, files=self.card(number))
             c.w32(info()["symbols"]["g_card_count"], 0)
             c.w8(info()["symbols"]["g_reading"], 1)
@@ -855,34 +882,294 @@ class Choose(unittest.TestCase):
         self.assertEqual(c.diag("lut_card"), 1)
 
 
-class Check(unittest.TestCase):
-    """用照片核对：相机要是有别的做法，得认得出来。"""
-    def test_tells_the_possible_behaviours_apart(self):
-        patches = [(r / 5, g / 5, b / 5) for r in range(1, 5) for g in range(1, 5) for b in range(1, 5)]
-        table = record(0).tables[PHOTO]
-        kind, words = table.words(0)
-        self.assertEqual(kind, 7)
+# 设置文件里的编号。别人的卡上已经存着这些：只能往后添，改了哪一个，他们选的就变成另一个
+SAVED = {0: "未选", 1: "富士 CC", 2: "富士 NC", 3: "富士 Eterna", 4: "柯达 Portra", 5: "柯达 Gold", 6: "柯达 2383", 7: "富士 Velvia", 8: "富士 Provia",
+         9: "富士 Astia", 10: "柯达 K64", 11: "柯达 E100", 12: "柯达 E100VS", 13: "理光正片", 14: "理光负片", 15: "理光留银", 16: "理光怀旧", 17: "理光逆冲",
+         18: "理光电影黄", 19: "理光电影绿", 20: "理光黑白", 21: "徕卡经典", 22: "徕卡当代", 23: "徕卡永恒", 24: "徕卡正片", 25: "徕卡单色", 26: "哈苏自然",
+         27: "哈苏明艳", 28: "哈苏静谧", 29: "哈苏翡翠", 30: "阿莱经典", 31: "阿莱柔和", 32: "阿莱胶片", 33: "电影暖调", 34: "青橙电影", 35: "森系胶片",
+         36: "日系清透", 37: "V-Log 还原", 38: "V-Log 徕卡", 39: "V-Log 哈苏", 40: "V-Log 阿莱", 41: "卡上 1", 42: "卡上 2", 43: "卡上 3", 44: "卡上 4",
+         45: "卡上 5", 46: "卡上 6", 47: "卡上 7", 48: "卡上 8"}
 
-        def shoot(to, how):
-            with Image.new("RGB", (8 * 60, 8 * 60)) as image:
-                for n, c in enumerate(patches):
-                    image.paste(tuple(round(255 * v) for v in how(c)), (n % 8 * 60, n // 8 * 60, n % 8 * 60 + 60, n // 8 * 60 + 60))
-                image.save(to, quality=97, subsampling=0)
+
+class Numbers(unittest.TestCase):
+    """设置文件里存的是编号，和菜单里排第几个是两回事。"""
+    def test_the_numbers_people_have_saved(self):
+        names = next(s for s in catalog.SETTINGS if s.key == "color.lut").values
+        self.assertEqual({n: names[n] for n in SAVED}, SAVED)
+        self.assertEqual([names[n] for n in lut.order(catalog.LUTS)], ["未选", *(x.name for x in catalog.LUTS), *(f"卡上 {n + 1}" for n in range(layout.CARD_LUTS))])
+
+    def test_wrong_numbers_stop_the_build(self):
+        """编号写错，别人存着的选择会变成另一个，或者菜单里的名称对不上：构建时就停下，说清楚是哪一个。"""
+        old = [x for x in catalog.LUTS if x.number < CARD]
+        def new(*numbers): return [*old[:5], *(catalog.color.Lut(n, "新的", "airy.cube") for n in numbers), *old[5:]]
+        self.assertEqual(lut.order(new(50, 49))[4:9], (4, 5, 50, 49, 6))
+        for luts, why in ((new(5), "“柯达 Gold”的编号 5 用了不止一次"), (new(49, 49), "“新的”的编号 49 用了不止一次"), (new(41), "“新的”的编号 41 是留给卡上的"),
+                          (new(48), "“新的”的编号 48 是留给卡上的"), (new(0), "“新的”的编号 0 不在 1 到 254 之间"), (new(255), "“新的”的编号 255 不在 1 到 254 之间"),
+                          (new(50), "没有编号为 49 的 LUT"), (old[1:], "没有编号为 1 的 LUT"), (old[:-1], "没有编号为 40 的 LUT")):
+            with tempfile.TemporaryDirectory() as t, mock.patch.object(catalog, "LUTS", tuple(luts)), mock.patch.object(lut, "builtin", list):     # 没拦住也不改写 luts.bin
+                with self.assertRaisesRegex(lut.LutError, why):
+                    lut.write(Path(t))
+                self.assertEqual(list(Path(t).iterdir()), [])
+
+
+class Inserted(unittest.TestCase):
+    """在中间和最前面各加一个：目录里只各添一行，菜单里就出现在那里，别人存着的选择一个都不变。用添过的目录真的构建一份来看。"""
+    AFTER, NEW = 5, max(CARD + layout.CARD_LUTS - 1, *NUMBERS) + 1      # 中间那个加在谁后面，编号是几
+    FIRST = NEW + 1                                         # 排在最前面的，编号反而最大
+    ADDED = {NEW: (catalog.T("柯达胶片", "Kodak Film"), 17), FIRST: (catalog.T("富士胶片", "Fuji Film"), 12)}      # 名称；颜色借用谁的
+    NAMES = {**SAVED, **{x.number: str(x.name) for x in catalog.LUTS}, **{n: str(name) for n, (name, _) in ADDED.items()}}
+    CARDS = {CARD: ("Teal 7", record(2)), CARD + 1: ("Warm 9", record(8))}
+    words, foot = Choose.words, staticmethod(Choose.foot)
+
+    @classmethod
+    def setUpClass(cls):
+        c = turn(camera({"color.lut": 26}), "color.strength", times=2)
+        c.key(BACK), c.live_view(), c.raw(up=1)
+        cls.saved = c.card["A"][layout.SETTINGS_FILE]       # 添之前的程序存下的
+
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.root = Path(folder.name)
+        for name in ("catalog", "firmware", "tools"):
+            shutil.copytree(lut.ROOT / name, cls.root / name)
+        for name in ("luts", "vendor"):
+            (cls.root / name).symlink_to(lut.ROOT / name)
+        path = cls.root / "catalog/color.py"
+        text = path.read_text(encoding="utf-8")
+        def line(number):
+            name, like = cls.ADDED[number]
+            return rf'\1Lut({number}, T("{name}", "{name.en}"), "{catalog.LUTS[NUMBERS.index(like)].file}"),\n'
+        for beside, to in ((cls.AFTER, r"\g<0>" + line(cls.NEW)), (NUMBERS[0], line(cls.FIRST) + r"\g<0>")):
+            text, count = re.subn(rf"(?m)^( *)Lut\({beside}, .*\n", to, text)
+            assert count == 1, beside
+        path.write_text(text, encoding="utf-8")
+        cls.run_there("-m", "tools.cli", "build")
+
+        cls.groups = [(name, [x.number for x in group]) for name, group in catalog.SERIES] + [("卡上", [*cls.CARDS])]
+        cls.mine = next(n for n, (_, group) in enumerate(cls.groups) if cls.AFTER in group)
+        group = cls.groups[cls.mine][1]
+        group.insert(group.index(cls.AFTER) + 1, cls.NEW)
+        cls.groups[0][1].insert(0, cls.FIRST)
+        cls.order = [n for _, group in cls.groups for n in group]
+
+    @classmethod
+    def run_there(cls, *args) -> str:
+        r = subprocess.run([sys.executable, *args], cwd=cls.root, capture_output=True, encoding="utf-8")
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout
+
+    def setUp(self):
+        there = mock.patch.object(model, "ROOT", self.root)     # 相机里装的是那一份程序
+        there.start()
+        self.addCleanup(there.stop)
+        self.files = {layout.LUT_FILE: lut.card_file([*self.CARDS.values()])}
+
+    def look(self, number) -> lut.Lut:
+        return self.CARDS[number][1] if number in self.CARDS else record(NUMBERS.index(self.ADDED[number][1] if number in self.ADDED else number))
+
+    def shows(self, c, number, strength=0):
+        """画面上套着的就是这一个。"""
+        look = self.look(number)
+        return self.words(c, style=V_LOG if look.vlog else 0) == look.tables[VIEW].words(0 if look.vlog else strength)[1]
+
+    def test_the_menu_goes_through_it_in_its_place(self):
+        """一个一个换过去：编号、画面上的颜色、名称、第几个，每一个都对得上。"""
+        c = turn(camera({"color.lut": self.order[0]}, files=self.files), "color.lut", times=0)
+        for series, group in self.groups:
+            for at, number in enumerate(group, 1):
+                self.assertEqual((settings(c)["color.lut"], self.shows(c, number)), (number, True))
+                c.stock_frame()                             # 画面刚按相配的格调准备过一次
+                self.assertIn(self.CARDS[number][0] if number in self.CARDS else self.NAMES[number], texts(c))
+                self.assertEqual(self.foot(c), f"{series} {at}/{len(group)}    左右 换一个    SET 换一组")
+                c.key(RIGHT)
+        for number in reversed(self.order):
+            c.key(LEFT)
+            self.assertEqual(settings(c)["color.lut"], number)
+
+    def test_set_goes_on_to_the_next_group(self):
+        """卡上只有一个也要停一下，一个都没有就跳过；最后回到排在最前面的那个，不是编号最小的。"""
+        firsts, one = [group[0] for _, group in self.groups], {layout.LUT_FILE: lut.card_file([self.CARDS[CARD]])}
+        for files, there in ((one, firsts), ({}, firsts[:-1])):
+            c = turn(camera({"color.lut": self.NEW}, files=files), "color.lut", times=0)
+            for number in (*there[self.mine + 1:], *there[:self.mine + 2]):
+                c.key(OK)
+                self.assertEqual(settings(c)["color.lut"], number)
+
+    def test_choices_saved_before_it_was_added(self):
+        """设置文件是添之前的程序写的：选的还是原来那个，强度也在。"""
+        for number in self.order:
+            if number not in self.ADDED:
+                text = self.saved.replace(b"color.lut = 26 ", b"color.lut = %d " % number)
+                c = Camera({layout.SETTINGS_FILE: text, **self.files}).load()
+                self.assertEqual(settings(c), {**helpers.NO_SETTINGS, **ON, "color.lut": number, "color.strength": 2})
+                self.assertTrue(self.shows(c, number, 2), number)
+
+    def test_every_list_is_in_the_order_of_the_menu(self):
+        """设置文件里的说明、功能清单都一样；核对照片时按名称找到的，也还是那一个。"""
+        built_in = self.order[:-len(self.CARDS)]
+        wanted = [f"{n} {self.NAMES[n]}" for n in (0, *built_in, *range(CARD, CARD + layout.CARD_LUTS))]
+        c = turn(camera({"color.lut": self.AFTER}), "color.lut", times=1)
+        c.key(BACK), c.live_view(), c.raw(up=1)
+        line = re.search(rf"(?m)^color.lut = {self.NEW} .*：(.*)$", c.card["A"][layout.SETTINGS_FILE].decode())
+        self.assertEqual(line[1].split("，"), wanted)
+        out = self.run_there("-c", "import catalog, zlib\nfrom tools import docs, lut, lut_check\nprint(docs.features())\n"
+                                   "lut.Lut.unpack = lambda raw: print('核对', zlib.crc32(raw))\n"       # 只看它取的是哪一份
+                                   "for x in catalog.LUTS: lut_check.pick(x.name)")
+        self.assertEqual(re.search("`color.lut`，取值 (.*)", out)[1].replace("（默认）", "").split("、"), wanted)
+        self.assertEqual(re.findall("(?m)^核对 (.*)", out), [str(zlib.crc32(self.look(n).pack())) for n in built_in])
+
+
+class Check(unittest.TestCase):
+    """用照片核对：相机要是有别的做法，得认得出来；相机里选的是哪一档强度、两次拍摄的曝光差一点，都不要紧。"""
+    PATCHES = [(r / 5, g / 5, b / 5) for r in range(1, 5) for g in range(1, 5) for b in range(1, 5)]
+    GRAYS = [(v / 64,) * 3 for v in range(64)]
+    DULL = [(v / 80, v / 82, v / 85) for v in range(8, 72)]
+    PARTS = "100%", "75%", "50%", "25%"
+
+    def check(self, name, how, patches=PATCHES, gain=1.0) -> list:
+        """拍两张色块，第二张的曝光是第一张的 gain 倍，颜色按 how 变过，拿去核对。"""
         with tempfile.TemporaryDirectory() as t:
-            off, on = Path(t) / "off.jpg", Path(t) / "on.jpg"
-            shoot(off, same)
-            for how, says in ((lambda c: lut.simulate(kind, words, lut.MATRIX[0], c), "和电脑算的一样"), (lambda c: lut.simulate(kind, words, lut.MATRIX[1], c), "BT.709 处理"),
-                              (lambda c: lut.simulate(5, words, lut.MATRIX[0], c), "亮度绕过"), (same, "没有生效"), (lambda c: (c[1], c[2], c[0]), "都对不上")):
-                shoot(on, how)
-                self.assertIn(says, lut_check.compare(off, on, "富士 CC")[-1])
-            patches[:] = [(v / 64,) * 3 for v in range(64)]                 # 只有灰色：系数是哪一套都一样
-            shoot(off, same), shoot(on, lambda c: lut.simulate(kind, words, lut.MATRIX[0], c))
-            self.assertIn("分不出来", lut_check.compare(off, on, "富士 CC")[-1])
+            photos = Path(t) / "off.jpg", Path(t) / "on.jpg"
+            for to, look in zip(photos, (same, lambda c: how(tuple(min(1, lut.shown(lut.light(v) * gain)) for v in c)))):
+                with Image.new("RGB", (8 * 60, 8 * 60)) as image:
+                    for n, c in enumerate(patches):
+                        image.paste(tuple(round(255 * v) for v in look(c)), (n % 8 * 60, n // 8 * 60, n % 8 * 60 + 60, n // 8 * 60 + 60))
+                    image.save(to, quality=97, subsampling=0)
+            return lut_check.compare(*photos, name)
+
+    @staticmethod
+    def applied(name, strength=0, which=PHOTO, matrix=lut.MATRIX[0], kind=None, other=0):
+        """相机套上这个 LUT 以后的颜色。后面几个参数用来假装相机是别的做法，或者写卡时把 .cube 改成了另一种（other=1）。"""
+        own, words = lut_check.pick(name)[other].tables[which].words(strength)
+        return lambda c: lut.simulate(kind or own, words, matrix, c)
+
+    def test_tells_the_possible_behaviours_apart(self):
+        self.assertEqual(record(NUMBERS.index(1)).tables[PHOTO].words(0)[0], 7)
+        name = "富士 CC"
+        for how, says in ((self.applied(name), "和电脑算的一样"), (self.applied(name, matrix=lut.MATRIX[1]), "BT.709 处理"), (self.applied(name, kind=5), "亮度绕过"),
+                          (self.applied(name, which=VIEW), "录像的那一份表"), (same, "没有生效"), (lambda c: (c[1], c[2], c[0]), "都对不上")):
+            self.assertIn(says, self.check(name, how)[-1])
+        self.assertIn("分不出来", self.check(name, self.applied(name), self.GRAYS)[-1], "只有灰色：系数是哪一套都一样")
+        self.assertIn("分不出是亮度绕过了 LUT，只改了颜色，还是 LUT 没有生效", self.check(name, same, self.GRAYS)[-1], "只改颜色的话，灰色也看不出来")
         with self.assertRaisesRegex(lut.LutError, "没有叫“x”的内置 LUT"):
             lut_check.pick("x")
         self.assertEqual(lut_check.pick("Fuji CC"), lut_check.pick("富士 CC"), "菜单里哪种语言的名称都认得")
         with self.assertRaisesRegex(lut.LutError, "读不了照片"):
             lut_check.compare(Path("/没有.jpg"), Path("/没有.jpg"), "富士 CC")
+
+    def test_any_strength_will_do(self):
+        """正常的 LUT，不管是哪一档，都不能说成没有生效、用错了表或者对不上；结论里写明最像哪一档。"""
+        for name in ("富士 CC", "柯达 Portra", "富士 Velvia", "日系清透", "理光黑白"):
+            for k, part in enumerate(self.PARTS):
+                *lines, said = self.check(name, self.applied(name, k))
+                marked = "".join(x for x in lines if "→" in x)
+                self.assertIn(f"和电脑算的一样：照片按 BT.601，亮度经过 LUT（强度 {part}，曝光 +0%）", marked, name)
+                self.assertNotIn("没有生效", marked + said, (name, part))
+                self.assertRegex(said, f"强度最像 {part}(。|$|，但打箭头的)", name)
+                if k < 2:                                   # 再低，几种做法之间的差别也跟着变小，可以说分不出是哪种
+                    self.assertTrue(said.startswith("结论：LUT 生效了，颜色和电脑算的一样"), (name, part, said))
+                self.assertEqual(len(lines), 6 if "亮度绕过" in "".join(lines) else 5, "每种做法只列一行")
+
+    def test_other_behaviours_at_lower_strengths(self):
+        for name, k, how, says in (("富士 CC", 2, dict(matrix=lut.MATRIX[1]), "照片其实按 BT.709 处理"), ("理光黑白", 1, dict(kind=5), "亮度绕过了 LUT，只改了颜色"),
+                                   ("富士 NC", 1, dict(which=VIEW), "用成了录像的那一份表")):
+            self.assertEqual(self.check(name, self.applied(name, k, **how))[-1], f"结论：LUT 生效了。强度最像 {self.PARTS[k]}。但相机的做法和电脑想的不一样：{says}。请提 issue，附上上面这几行")
+
+    def test_two_strengths_equally_close(self):
+        """只是强度说不准，做法认得出：不能说成分不出来，叫人重拍。"""
+        full = self.applied("富士 Velvia")
+        said = self.check("富士 Velvia", lambda c: tuple(a + (b - a) * 0.625 for a, b in zip(c, full(c))))[-1]
+        self.assertEqual(said, "结论：LUT 生效了，颜色和电脑算的一样。强度最像 75% 或 50%")
+
+    def test_the_exposure_may_differ(self):
+        """两次拍摄，曝光常会差几个百分点，和 25% 的 LUT 改变的一样多。得先扣掉，不然没有生效会说成生效，生效的又说成没有。"""
+        for name in ("青橙电影", "徕卡当代", "哈苏明艳"):
+            *lines, said = self.check(name, same, gain=1.05)
+            self.assertRegex(lines[1], r"LUT 没有生效（曝光 \+[456]%）")
+            self.assertEqual(said, "结论：LUT 没有生效", name)
+            *lines, said = self.check(name, self.applied(name, 3), gain=0.95)
+            self.assertRegex("".join(x for x in lines if "→" in x), "和电脑算的一样：照片按 BT.601，亮度经过 LUT（强度 25%，曝光 -[456]%）", name)
+            self.assertRegex(said, "强度最像 25%(。|$|，但打箭头的)", name)
+        lines = self.check("富士 CC", same, self.DULL[:32] + [(1, 1, 1)] * 32, gain=1.05)
+        self.assertRegex(lines[1], r"LUT 没有生效（曝光 \+[456]%）", "过曝的地方已经到顶，亮不上去")
+
+    def test_the_white_balance_may_differ_a_little(self):
+        """白平衡差一点，每种做法都不太准，差得不多的就不算数：不然没有生效会说成只改了颜色，25% 会说成没有生效。"""
+        for name, k, warm, says in (("柯达 E100VS", None, 1.03, "亮度绕过了 LUT，只改了颜色"), ("理光电影黄", 3, 0.97, "强度 25%")):
+            how = same if k is None else self.applied(name, k)
+            said = self.check(name, lambda c: how((min(1, c[0] * warm), c[1], min(1, c[2] / warm))), self.DULL)[-1]
+            self.assertIn(f"结论：分不出是{says}，还是 LUT 没有生效。", said, name)
+
+    def test_only_a_small_difference_in_exposure_is_taken_out(self):
+        """差得多了，就不是同样的两张，不能硬凑出一个结论。"""
+        *lines, said = self.check("富士 CC", same, gain=1.2)
+        self.assertIn("LUT 没有生效（曝光 +15%）", lines[1])
+        self.assertIn("都对不上", said)
+
+    def test_another_lut_does_not_fit(self):
+        """名称写错了，或者相机里选的是另一个：剩下的差别比拍摄带来的大，不能说成是哪一档强度。"""
+        self.assertIn("都对不上", self.check("徕卡当代", self.applied("柯达 E100"))[-1])
+
+    def test_the_weakest_strength_can_look_like_nothing(self):
+        """25% 本来就接近没开。颜色少的时候，两边差不多一样准，最吻合的常常不是真的那一个，得说分不出来，不能硬选。"""
+        for how in (same, self.applied("柯达 E100", 3)):
+            for gain in (0.95, 1, 1.05):
+                self.assertIn("结论：分不出是强度 25%，还是 LUT 没有生效。", self.check("柯达 E100", how, self.DULL, gain)[-1], gain)
+        self.assertEqual(self.check("柯达 E100", same)[-1], "结论：LUT 没有生效", "颜色够多就说得清")
+        dark = [(v / 160,) * 3 for v in range(8, 72)]
+        for how, says in ((same, "亮度绕过了 LUT，只改了颜色，还是强度 25%"), (self.applied("哈苏明艳", 3), "强度 75% 或 50% 或 25%，还是亮度绕过了 LUT，只改了颜色")):
+            self.assertIn(f"结论：分不出是{says}，还是 LUT 没有生效。", self.check("哈苏明艳", how, dark)[-1])
+
+    def test_v_log_luts_are_always_at_full_strength(self):
+        """相机对它们不看强度：不提哪一档，也不叫人改用 100%。画面只变了一半就是对不上，不能说成 50%。"""
+        name = "V-Log 还原"
+        full = self.applied(name)
+        brighter = lut.vlog(1.05) - lut.vlog(1)             # V-Log 是对数，亮 5% 就是处处加同样多
+        *lines, said = self.check(name, lambda c: full(tuple(v + brighter for v in c)))
+        self.assertIn("固定 100% 强度", lines[0])
+        self.assertIn("亮度经过 LUT（曝光 +5%）", lines[1])
+        self.assertEqual(said, "结论：LUT 生效了，颜色和电脑算的一样")
+        said = self.check(name, full, self.GRAYS)[-1]
+        self.assertIn("LUT 生效了，但打箭头的", said)
+        self.assertTrue(said.endswith("请对着有鲜艳红绿蓝的场景再拍"), said)
+        self.assertNotIn("强度", said)
+        lines = self.check(name, self.applied(name, 2))
+        self.assertIn("都对不上", lines[-1])
+        self.assertNotIn("50%", "".join(lines))
+
+    def test_a_file_may_be_written_as_the_other_kind(self):
+        """写卡时可以用 --vlog、--rec709 改过判断，从文件上看不出来，所以两种都得试。"""
+        right = "LUT 生效了，颜色和电脑算的一样"
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(lut, "convert", functools.lru_cache(None)(lut.convert)):       # 换算一次要一秒
+            for title, file, k, patches, says in (("V-Log Travel", "kodak-e100", 3, self.DULL, "分不出是强度 25%，还是 LUT 没有生效"),
+                                                  ("V-Log Travel", "hasselblad-radiance", 2, self.PATCHES, f"{right}。强度最像 50%"),
+                                                  ("Travel", "hasselblad-radiance", 0, self.PATCHES, right)):
+                path = Path(t) / f"{title}.cube"
+                path.write_bytes((lut.BUILTIN / f"{file}.cube").read_bytes())
+                looks, other = (self.applied(str(path), k, other=n) for n in (0, 1))
+                said = self.check(str(path), other, patches)[-1]
+                self.assertRegex(said, f"^结论：{says}(。强度越低|$)", (title, file))
+            lines = self.check(str(path), lambda c: tuple((a + b) / 2 for a, b in zip(looks(c), other(c))))
+            self.assertIn("最像的强度", lines[0], "两种差不多时，按看着像的那种算")
+
+
+class Credits(unittest.TestCase):
+    OWNERS = {"ybh8341/SongxiaImage-lut": "LumixLutSearch", "LumiMod/Lumix_Tool": "LumixTool"}
+
+    def test_community_luts_come_with_the_notice_of_their_authors(self):
+        """.cube 里写着数据来自社区的，luts/LICENSE.md 要列出来源和版权；许可全文与仓库的 LICENSE 一样。"""
+        notice = (lut.BUILTIN / "LICENSE.md").read_text(encoding="utf-8")
+        listed, community = dict(re.findall(r"(?m)^\| `(\S+)` \| (.+)$", notice)), {}
+        for item in catalog.LUTS:
+            found = re.search(r"社区的 (\S+)（(\S+)）", (lut.BUILTIN / item.file).read_text(encoding="utf-8"))
+            if found:
+                mine = f"Copyright (c) 2026 {self.OWNERS[found[2]]} contributors"
+                self.assertIn(f"\n{mine}\n", notice, "许可全文前面要有这一行")
+                community[item.file] = f"{item.name} / {catalog.english(item.name)} | {found[2]}: `{found[1]}` | {mine} |"
+        self.assertEqual(len(community), 4)
+        self.assertEqual(listed, community)
+        mit = (lut.ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn(mit[mit.index("Permission is hereby granted"):].strip(), notice)
 
 
 class Cost(unittest.TestCase):

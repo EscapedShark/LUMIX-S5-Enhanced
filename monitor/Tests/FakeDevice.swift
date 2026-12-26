@@ -5,7 +5,7 @@ final class FakeDevice: ICCameraDevice {
     typealias Done = (Error?) -> Void
 
     let inside: FakeCamera
-    var title = "DC-S5", kind = ICDeviceTransport.transportTypeUSB.rawValue, files = 0
+    var title = "DC-S5", kind = ICDeviceTransport.transportTypeUSB.rawValue, maker = Int32(Lumix.maker), files = 0
     var isOpen = false
     var opening: (FakeDevice, @escaping Done) -> Void = { $0.isOpen = true; $1(nil) }
     var closing: (FakeDevice, @escaping Done) -> Void = { $0.isOpen = false; $1(nil) }
@@ -19,7 +19,7 @@ final class FakeDevice: ICCameraDevice {
 
     override var name: String? { title }
     override var transportType: String? { kind }
-    override var usbVendorID: Int32 { kind == ICDeviceTransport.transportTypeUSB.rawValue ? Int32(Lumix.maker) : 0 }
+    override var usbVendorID: Int32 { kind == ICDeviceTransport.transportTypeUSB.rawValue ? maker : 0 }
     override var usbProductID: Int32 { 0x2382 }
     override var hasOpenSession: Bool { isOpen }
     override var capabilities: [String] { [ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue] }

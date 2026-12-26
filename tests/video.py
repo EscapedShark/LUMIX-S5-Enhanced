@@ -3,11 +3,11 @@ import struct
 
 import catalog
 from catalog.model import Call, Insert
-from tests.camera import SCRATCH, STACK, VAR, Camera, info
+from tests.camera import SCRATCH, STACK, VAR, Camera
 from tests.helpers import camera
 from tools import stock
 
-FULL, APSC, PIXEL = 0, 1, 2                             # 图像区域
+FULL, PIXEL, APSC = 0, 1, 2                             # 图像区域。1 是一个像素对一个像素，2 是 APS-C；原厂菜单里的次序是 0、2、1
 FHD, UHD, C4K, K59 = 4, 5, 6, 10                        # 尺寸
 ASPECT = {C4K: 0x600, 11: 0x200}                        # 画面比例的编号，跟着尺寸走：17:9、3:2，别的是 16:9 的 0x300
 P24, P25, P30, P48, P50, P60, P100, P120 = 0, 2, 3, 4, 6, 7, 8, 9       # 帧率。P48 是 47.95

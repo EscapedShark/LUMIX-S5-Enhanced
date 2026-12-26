@@ -8,7 +8,7 @@ from unittest import mock
 import catalog
 from catalog.model import T
 from tests.camera import (BACK, DOWN, FULL_PRESS, HALF_PRESS, INFO, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, SURFACE_H, SURFACE_W, VAR, PowerCut, info)
-from tests.helpers import NO_SETTINGS, PAGES, camera, drawn, flags, row_of, settings, texts, turn, wrong_glyphs
+from tests.helpers import NO_SETTINGS, PAGES, boxes, camera, choose, drawn, flags, row_of, settings, texts, turn, wrong_glyphs
 from tools import font, generate, layout, lut
 from tools.build import FW
 
@@ -26,6 +26,8 @@ tab_y = row_y
 
 
 LABEL_X, LESS_X, VALUE_X, MORE_X = 300, 560, 738, 916
+CONFIRM_AT, CANCEL_AT = (315, 560), (645, 560)          # 确认页的两个按钮
+CONFIRM_MS = 500                                        # 确认页出来多久以后才能确认
 
 CODE = (FW / "ui/menu.c").read_text(encoding="utf-8")
 SAID = dict(re.findall(r'"([^"\n]+)", "([^"\n]+)"', CODE))         # 界面自己的话：中文 -> 英文
@@ -42,9 +44,14 @@ def say(text, lang):
     return text if not lang or text.isascii() else text.en if isinstance(text, T) else SAID[text]
 
 
-def title(c, notice=0, failed=0):
-    """让标题栏改说这句话：一条短消息，或者没有短消息时的“没有保存”。"""
+NOTICES = range(1, 11)                                  # ui.h 里的短消息
+TITLES = [dict(failed=1), dict(failed=2), *(dict(notice=n) for n in NOTICES)]     # 1 写不进，2 等用户选留哪一份
+
+
+def title(c, notice=0, failed=0, lines=255):
+    """让标题栏改说这句话：一条短消息，或者没有短消息时，为什么没有保存。"""
     c.w8(layout.UI_AT + 8, notice)
+    c.w8(layout.UI_AT + 9, lines)
     c.w32(layout.UI_AT + 12, c.now)
     c.w8(layout.KEEP_AT + 6, failed)
     c.w32(layout.UI_AT, c.ui()["rev"] + 2)                  # 改完是偶数
@@ -100,7 +107,15 @@ class Keys(unittest.TestCase):
                 for _ in range(row):
                     c.key(DOWN)
                 c.key(RIGHT)
-                self.assertEqual(settings(c), {**NO_SETTINGS, s.key: 1})
+                self.assertEqual(settings(c), {**NO_SETTINGS, s.key: catalog.LUTS[0].number if s.key == "color.lut" else 1})
+
+    def test_the_hint_says_what_set_does(self):
+        """SET 在设置行上是换到下一个取值，在“保存设置”这些行上才是确认：底部要照实说。"""
+        for key, says in (("video.unlimited", "拨盘 换页    上下 选择    左右或 SET 调整"), ("save", "拨盘 换页    上下 选择    SET 确认"), ("about", "拨盘 换页    上下 选择")):
+            self.assertIn(says, texts(turn(self.c, key, times=0)))
+        c = turn(camera(), "video.unlimited")
+        c.key(OK)
+        self.assertEqual(settings(c), NO_SETTINGS)
 
     def test_help_opens_and_closes(self):
         self.c.key(DOWN)
@@ -145,6 +160,7 @@ class Keys(unittest.TestCase):
         c.key(BACK)
         self.assertEqual((c.ui()["view"], settings(c)["video.cinema"]), (MENU, 1))
         c.key(OK)
+        c.run(CONFIRM_MS)
         c.key(OK)
         self.assertEqual(settings(c), {**NO_SETTINGS, "ui.theme": 2, "ui.language": 1}, "菜单的颜色和语言保留")
         self.assertEqual((c.ui()["view"], c.ui()["notice"]), (MENU, 3))
@@ -169,9 +185,9 @@ class Keys(unittest.TestCase):
 
     def test_only_what_has_to_wait_is_said_to_wait(self):
         """录像中：语言和颜色马上就变，改了又改回来的、开关关着时选的 LUT 也没什么可等。这时别的话照说，例如哪一组没能生效。"""
-        c = camera({"video.cinema": 1}, lambda c: c.w16(0x065256B8, 0x1234)).open_menu()     # 有一组和原厂对不上
+        c = camera({"video.cinema": 1}, lambda c: c.w16(0x065255F2, 0x1234)).open_menu()     # 有一组和原厂对不上
         c.w8(VAR["recording"], 1)
-        said = [("正在录像，停止后生效", "1 组改动没能生效"), ("Takes effect after recording", "1 not applied")]
+        said = [("正在录像，停止后生效", "1 组改动没能生效"), ("Takes effect after recording", "1 change(s) not applied")]
         for key, waits in (("ui.theme", 0), ("color.lut", 0), ("color.strength", 0), ("video.hdmi", 1), ("video.hdmi", 0), ("ui.language", 0), ("video.unlock", 1), ("ui.language", 1)):
             turn(c, key)
             wait, broken = said[settings(c)["ui.language"]]
@@ -181,18 +197,57 @@ class Keys(unittest.TestCase):
         self.assertFalse(flags(c)["apply_later"])
         self.assertIn(said[0][1], texts(c))
 
+    def test_a_missing_lut_does_not_hide_the_others(self):
+        """选的 LUT 不在卡上，另外还有一组没能生效：标题说一共几组，不能只说 LUT。"""
+        gone = {"color.on": 1, "color.lut": catalog.color.CARD}
+        for values, says in ((gone, "选的 LUT 不在存储卡上"), ({**gone, "video.cinema": 1}, "2 组改动没能生效"), ({"video.cinema": 1}, "1 组改动没能生效")):
+            self.assertIn(says, texts(camera(values, lambda c: c.w16(0x065255F2, 0x1234)).open_menu()))
+
     def test_reset_while_recording_waits_too(self):
         c = camera({"video.cinema": 1})
         on = c.diag("groups_on")
         c.w8(VAR["recording"], 1)
-        turn(c, "reset", times=0)
-        c.key(OK), c.key(OK)
+        choose(c, "reset")
+        c.run(CONFIRM_MS), c.key(OK)
         self.assertIn("已恢复默认设置", texts(c))
         c.run(2300)
         self.assertEqual(("正在录像，停止后生效" in texts(c), c.diag("groups_on")), (True, on), "还用着原来的设置，不能说已经生效")
         c.w8(VAR["recording"], 0)
         c.run(300)
         self.assertEqual(("正在录像，停止后生效" in texts(c), c.diag("groups_on")), (False, (0, 0)))
+
+    def test_set_pressed_again_in_a_hurry_does_not_confirm(self):
+        """连按两下 SET：确认页出来半秒以内的不算。之后再按照常确认；取消不用等。"""
+        used = {**NO_SETTINGS, "video.cinema": 1}
+        for display in (1, 2):
+            for gap, key, want in ((30, OK, (CONFIRM, used)), (150, OK, (CONFIRM, used)), (400, OK, (CONFIRM, used)), (490, OK, (CONFIRM, used)),
+                                   (520, OK, (MENU, NO_SETTINGS)), (3000, OK, (MENU, NO_SETTINGS)), (0, BACK, (MENU, used)), (100, BACK, (MENU, used))):
+                with self.subTest(display=display, gap=gap, key=key):
+                    c = turn(camera({"video.cinema": 1}, lambda c: c.w32(VAR["display"], display)), "reset", times=0)
+                    c.event(OK)
+                    c.run(gap)
+                    c.event(key)
+                    self.assertEqual((c.ui()["view"], settings(c)), want)
+                    if want[0] == CONFIRM:
+                        c.run(CONFIRM_MS), c.event(OK)
+                        self.assertEqual((c.ui()["view"], settings(c)), (MENU, NO_SETTINGS), "没算数的那一下，不影响后面的")
+
+    def test_the_wait_starts_when_the_question_is_on_the_screen(self):
+        """画面来得晚，半秒也跟着往后：没有看见的问题不能算已经确认。"""
+        c = turn(camera({"video.cinema": 1}), "reset", times=0)
+        c.pending = True                                # 上一帧一直没有翻转完
+        for _ in range(3):
+            c.event(OK)
+            c.run(400)
+        self.assertNotIn("恢复默认设置？", texts(c))
+        c.pending = False
+        c.run(300)
+        self.assertIn("恢复默认设置？", texts(c))
+        c.event(OK)
+        self.assertEqual((c.ui()["view"], settings(c)["video.cinema"]), (CONFIRM, 1))
+        c.run(300)
+        c.event(OK)
+        self.assertEqual((c.ui()["view"], settings(c)), (MENU, NO_SETTINGS))
 
 
 class Touch(unittest.TestCase):
@@ -280,8 +335,44 @@ class Touch(unittest.TestCase):
         self.assertEqual(self.c.ui()["view"], MENU)
         self.c.tap(VALUE_X, row_y(row))
         self.assertEqual(self.c.ui()["view"], CONFIRM)
-        self.c.tap(640, 400)
+        self.c.tap(*CANCEL_AT)
         self.assertEqual(self.c.ui()["view"], MENU)
+
+    def reset_row(self, c):
+        """“恢复默认设置”现在显示在第几行。"""
+        return next((y - HEAD) // STEP for text, _, y, _ in drawn(c) if text == "恢复默认设置")
+
+    def test_tapping_again_and_again_does_not_confirm(self):
+        """在“恢复默认设置”上连点：第一下选中，第二下出来确认页，后面的不论快慢都不算。"""
+        for x in (200, LABEL_X, 370, 440):
+            for gap in (0, 100, 200, 600, 3000):
+                with self.subTest(x=x, gap=gap):
+                    c = camera({"video.cinema": 1}).open_menu()
+                    c.tap(60, tab_y(DEVICE))
+                    y = row_y(self.reset_row(c))
+                    for _ in range(5):
+                        c.tap(x, y)
+                        c.run(gap)
+                    self.assertEqual((c.ui()["view"], settings(c)["video.cinema"]), (CONFIRM, 1))
+
+    def test_the_whole_row_is_clear_of_the_buttons(self):
+        """确认页出来以后，原来那一行的任何地方都点不中按钮。"""
+        c = turn(camera({"video.cinema": 1}), "reset", times=0)
+        top = HEAD + STEP * self.reset_row(c)
+        c.key(OK), c.run(600)
+        for y in (*range(top, top + STEP, 9), top + STEP - 1):
+            for x in range(120, 960, 40):
+                c.tap(x, y)
+                self.assertEqual(c.ui()["view"], CONFIRM, (x, y))
+        self.assertEqual(settings(c)["video.cinema"], 1)
+
+    def test_a_tap_on_confirm_counts_after_half_a_second(self):
+        for wait, at, want in ((0, CONFIRM_AT, (CONFIRM, 1)), (300, CONFIRM_AT, (CONFIRM, 1)), (600, CONFIRM_AT, (MENU, 0)), (0, CANCEL_AT, (MENU, 1)), (600, CANCEL_AT, (MENU, 1))):
+            with self.subTest(wait=wait, at=at):
+                c = choose(camera({"video.cinema": 1}), "reset")    # 走到这里，确认页已经出来 100 毫秒左右
+                c.run(wait)
+                c.tap(*at)
+                self.assertEqual((c.ui()["view"], settings(c)["video.cinema"]), want)
 
     def test_release_without_a_position_counts_where_it_began(self):
         self.c.touch(VALUE_X * 2 // 3, row_y(1) * 3 // 4, 1)
@@ -410,6 +501,11 @@ class Picture(unittest.TestCase):
         have = {c for c, _, _ in font.glyphs()}
         self.assertEqual(set(font.needed()) - have, set())
 
+    def test_the_stored_characters_are_what_the_font_gives(self):
+        """换了字体或大小，却忘了删掉 glyphs.bin 重画，会在这里发现。"""
+        every = font.glyphs()
+        self.assertEqual({c: (width, bits) for c, width, bits in every}, font.draw([c for c, _, _ in every]))
+
     def test_every_character_is_unpacked_exactly(self):
         """字库是压缩的：相机解出来的每一个字，都要和画好的一模一样。"""
         c, count = camera(), len(font.glyphs())
@@ -469,7 +565,7 @@ class Picture(unittest.TestCase):
         w = font.widths()
         size = lambda t: sum(w[ch] for ch in t)
         why, notices = table("why[LUT_REASONS]"), table("notices[NOTICES]")
-        self.assertEqual((len(why), len(notices)), (8, 5))
+        self.assertEqual((len(why), len(notices)), (8, 9))
         for lang, value in enumerate((layout.MENU_VALUE, layout.MENU_VALUE_ENGLISH)):
             for p in catalog.PAGES:
                 self.assertLessEqual(size(say(p.title, lang)), 118 - 2 * 10)
@@ -477,14 +573,19 @@ class Picture(unittest.TestCase):
                     self.assertLess(size(say(r.label, lang)), 960 - 72 - value - 56 - 144 - 12, r.label)
                     for v in getattr(r, "values", None) or (r.value,):
                         self.assertLessEqual(size(say(v, lang) + (say(" 未生效", lang) if getattr(r, "needs", None) else "")), value, v)
-            foot = [*why, "拨盘 换页    上下 选择    左右 调整    SET 确认", "V-Log 用的 LUT 强度始终是 100%"]
+            foot = [*why, "拨盘 换页    上下 选择    左右或 SET 调整", "拨盘 换页    上下 选择    SET 确认", "V-Log 用的 LUT 强度始终是 100%"]
             foot = [say(t, lang) for t in foot] + [f"{say(name, lang)} {len(group)}/{len(group)}    {say(more, lang)}" for name, group in catalog.SERIES
                                                    for more in ("左右 换一个    SET 换一组", "“LUT 开关”还没有打开", "按过 Fn，这一段没有套 LUT")]
             for text in foot:
                 self.assertLess(24 + size(text), 960 - 24 - size("99/99") - 24, text)
             buttons = 960 - 24 - size(say("退出", lang)) - 36 - size(say("DISP 说明", lang))
-            for text in (*notices, " 组改动没能生效", "设置还没有保存到存储卡", "回到取景后自动保存", "正在录像，停止后生效"):
+            for text in (*notices, " 组改动没能生效", "选的 LUT 不在存储卡上", "设置还没有保存到存储卡", "S5X.TXT 改过，请重新读取或保存", "回到取景后自动保存", "正在录像，停止后生效"):
                 self.assertLessEqual(24 + size("99" * (text[0] == " ") + say(text, lang)) + 24, buttons, text)
+            self.assertLessEqual(24 + size(say("S5X.TXT 有 ", lang) + "255" + say(" 行没认出，用默认值", lang)) + 24, buttons)
+
+    def test_names_written_by_an_older_version_can_be_read(self):
+        """卡上的 LUT 名称是写它的那一版照自己的字库留下的：以后的字库里少一个字，菜单上就多一个问号。"""
+        self.assertEqual({*"们作修候圈外它宽幅弃归截才采集"} - {*font.widths()}, set())
 
     def screens(self, values=None, files=None):
         """两种语言，后屏和取景器，各开一次菜单，连同一个检查：真正画出来的每一段文字都在屏幕里，同一行的两段隔得开。"""
@@ -517,23 +618,41 @@ class Picture(unittest.TestCase):
                     c.key(DOWN)
                 c.key(NEXT)
 
+    def test_the_question_and_its_buttons_are_whole(self):
+        """确认页：两个按钮都在屏幕里，一样大，各有一句话完整地写在里面；其余的话都在按钮外面。"""
+        for lang, c, check in self.screens():
+            choose(c, "reset")
+            said, (w, h) = check(), (1024, 768) if c.r32(VAR["display"]) == 2 else (960, 640)
+            self.assertEqual(said, [say(text, lang) for text in ("恢复默认设置？", "全部增强功能会关闭，设置文件也会重写。", "照片、视频和其他文件不受影响。", "SET 确认", "BACK 取消")])
+            buttons = boxes(c)
+            self.assertEqual(len(buttons), 2)
+            (left, top, wide, tall), other = buttons
+            self.assertEqual(other[1:], (top, wide, tall))
+            self.assertTrue(24 <= left and left + wide + 24 <= other[0] and other[0] + wide <= w - 24 and top + tall <= h - 24, buttons)
+            for text, x, y, size in drawn(c):
+                inside = [left <= x and x + size <= left + wide and top <= y and y + TEXT <= top + tall for left, top, wide, tall in buttons]
+                apart = [y + TEXT <= top or y >= top + tall or x + size <= left or x >= left + wide for left, top, wide, tall in buttons]
+                self.assertEqual((sum(inside), sum(apart)), (1, 1) if text in said[-2:] else (0, 2), text)
+
     def test_messages_stay_clear_of_the_buttons(self):
         """标题栏的每一句话：和名称一起放不下时让出名称，不能压到右边的按钮。"""
         beside = set()
         for lang, c, check in self.screens({"video.cinema": 1}):
             name, seen = say("S5 增强", lang), set()
-            for notice in range(6):
-                title(c, notice, failed=notice == 0)
+            for says in TITLES:
+                title(c, **says)
                 have = check()
                 seen.add(have[have[0] == name])
                 beside.add(have[0] == name)
-            self.assertEqual(len(seen), 6)
+            self.assertEqual(len(seen), len(TITLES))
         self.assertEqual(beside, {True, False}, "短的和名称并排，长的单独放")
 
     def test_only_what_went_wrong_is_red(self):
         c = camera({"video.cinema": 1}).open_menu()
-        for says, wrong in (dict(failed=1), True), (dict(notice=1), False), (dict(notice=2), True), (dict(notice=3), False), (dict(notice=4), False), (dict(notice=5), True):
+        fine = [dict(), dict(failed=3), *(dict(notice=n) for n in (1, 3, 4, 7))]      # 没有事；关机以前没来得及存；存好了、恢复了、读好了、录完会存
+        for says in (*fine, *TITLES):
             title(c, **says)
+            wrong = says not in fine
             head = struct.iter_unpack("<H", c.screen()[:HEAD * 960 * 2])
             self.assertEqual(any(v >> 11 > 25 and (v >> 5 & 63) < 25 for (v,) in head), wrong, (says, texts(c)[0]))
 
@@ -554,7 +673,7 @@ class Picture(unittest.TestCase):
         """卡上的 LUT 用文件里的名称，最长 31 个字节：说明页里也不能盖住左边的标题。"""
         w = font.widths()
         for name in ("W" * 31, "中" * 10, "Teal 7"):
-            for _, c, check in self.screens({"color.on": 1, "color.lut": 1 + len(catalog.LUTS)}, {layout.LUT_FILE: lut.card_file([(name, lut.Lut.unpack(lut.STORE.read_bytes()[4:4 + lut.RECORD.size]))])}):
+            for _, c, check in self.screens({"color.on": 1, "color.lut": catalog.color.CARD}, {layout.LUT_FILE: lut.card_file([(name, lut.Lut.unpack(lut.STORE.read_bytes()[4:4 + lut.RECORD.size]))])}):
                 turn(c, "color.lut", times=0)
                 c.key(INFO)
                 label, value, *_ = check()
@@ -602,7 +721,7 @@ class English(unittest.TestCase):
 
     def test_nothing_is_left_in_chinese(self):
         """逛遍每一页、每一段说明、确认框和各种提示：除了语言那一行，一个汉字也没有。界面自己的每句话都要真的出现过。"""
-        c = camera({"ui.language": 1, "color.on": 1, "color.lut": 1}).open_menu()
+        c = camera({"ui.language": 1, "color.on": 1, "color.lut": catalog.LUTS[0].number}).open_menu()
         seen = set()
 
         def look(key):
@@ -615,10 +734,12 @@ class English(unittest.TestCase):
         turn(c, "reset", times=0)
         for key in (OK, OK):
             look(key)
-        for notice in range(6):
-            title(c, notice, failed=notice == 0)
+            c.run(CONFIRM_MS)
+        for says in TITLES:
+            title(c, **says)
             seen.update(texts(c))
-        gone, vlog = len(catalog.LUTS) + 1, 1 + next(n for n, item in enumerate(catalog.LUTS) if item.vlog)
+        seen.update(texts(camera({"ui.language": 1, "video.cinema": 1}, lambda c: c.w16(0x065255F2, 0x1234)).open_menu()))     # 有一组和原厂对不上
+        gone, vlog = catalog.color.CARD, next(item.number for item in catalog.LUTS if item.vlog)
         for values in ({"color.on": 0, "video.hdmi": 1}, {"color.lut": gone}, {"color.lut": vlog, "color.strength": 1}):
             c = camera({"ui.language": 1, "color.on": 1, **values})
             c.w8(VAR["photo_style"], 0x0A)                  # V-Log
@@ -629,8 +750,9 @@ class English(unittest.TestCase):
         self.assertEqual({t for t in seen if HAN.search(t)}, {"语言 Language"})
         spoken = {en for en in SAID.values() if any(en in t for t in seen)}
         self.assertEqual(set(SAID.values()) - spoken - {SAID[t] for t in table("why[LUT_REASONS]")}, set(), "为什么没有套 LUT 的那几句，在 test_lut 里看")
-        for text in ("Restore defaults?", "Defaults restored", "Takes effect after recording", "Settings not saved to card", "No complete settings file",
-                     "Fuji 1/3    ◀▶ Change    SET Next group"):
+        for text in ("Restore defaults?", "Defaults restored", "Takes effect after recording", "Settings not saved to card", "S5X.TXT was edited. Reload or save",
+                     "Saved to the other card only", "Program card: no complete S5X.TXT",
+                     f"{say(catalog.SERIES[0][0], 1)} 1/{len(catalog.SERIES[0][1])}    ◀▶ Change    SET Next group"):
             self.assertIn(text, seen)
 
     def test_every_lut_name_is_shown_in_full(self):

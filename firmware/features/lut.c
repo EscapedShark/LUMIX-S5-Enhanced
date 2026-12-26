@@ -74,14 +74,19 @@ void lut_start(uint8_t drive) {
 
 bool lut_unfinished(void) { return g_reading; }
 
+/* 这个编号在菜单里是第几个。0 是“未选”，没有这个编号时也是 0。 */
+static uint32_t position(uint8_t choice) {
+    uint32_t at = LUT_CHOICES - 1u;
+    while (at && k_lut_order[at] != choice) --at;
+    return at;
+}
+
 static const Lut *find(uint8_t choice) {
-    uint32_t n = choice - 1u;
+    uint32_t n = position(choice) - 1u;
     if (n < LUT_BUILTIN) return &k_luts[n];
     n -= LUT_BUILTIN;
     return n < g_card_count ? &g_card.file.item[n].lut : 0;
 }
-
-bool lut_exists(uint8_t choice) { return find(choice) != 0; }
 
 /* 要套哪一个：开关关着，或者还没有选，都是 0。 */
 static uint8_t chosen(void) { return keep.settings.v[S_COLOR_ON] ? keep.settings.v[S_COLOR_LUT] : 0u; }
@@ -102,23 +107,32 @@ static bool for_vlog(uint8_t choice) {
 
 LutPlace lut_place(uint8_t choice) {
     LutPlace place = { 0, 0, 0 };
-    for (uint32_t i = 0; lut_exists(choice) && i < LUT_SERIES && choice >= k_lut_series[i].first; ++i) {
+    uint32_t at = find(choice) ? position(choice) : 0u;
+    for (uint32_t i = 0; i < LUT_SERIES && at >= k_lut_series[i].first; ++i) {
         uint32_t first = k_lut_series[i].first, end = i + 1u < LUT_SERIES ? k_lut_series[i + 1u].first : first + g_card_count;
-        place = (LutPlace){ &k_lut_series[i].name, choice - first + 1u, end - first };
+        place = (LutPlace){ &k_lut_series[i].name, at - first + 1u, end - first };
     }
     return place;
 }
 
+uint8_t lut_step(uint8_t choice, int32_t step) {
+    uint32_t at = position(choice);
+    do at = (at + (step < 0 ? LUT_CHOICES - 1u : 1u)) % LUT_CHOICES;
+    while (!find(k_lut_order[at]));
+    return k_lut_order[at];
+}
+
 uint8_t lut_next_series(uint8_t choice) {
+    uint32_t at = position(choice);
     for (uint32_t i = 0; i < LUT_SERIES; ++i) {
-        uint8_t first = (uint8_t)k_lut_series[i].first;
-        if (first > choice && lut_exists(first)) return first;
+        uint32_t first = k_lut_series[i].first;
+        if (first > at && find(k_lut_order[first])) return k_lut_order[first];
     }
-    return (uint8_t)k_lut_series[0].first;
+    return k_lut_order[k_lut_series[0].first];
 }
 
 bool lut_name(uint8_t choice, char *to, uint32_t room) {
-    uint32_t n = choice - 1u - LUT_BUILTIN, i = 0;
+    uint32_t n = position(choice) - 1u - LUT_BUILTIN, i = 0;
     if (n >= g_card_count) return false;
     for (; i + 1u < room && i < sizeof(g_card.file.item[n].name) && g_card.file.item[n].name[i]; ++i) to[i] = g_card.file.item[n].name[i];
     to[i] = 0;

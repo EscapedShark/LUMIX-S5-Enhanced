@@ -1,7 +1,8 @@
 """菜单字库：每个字 44 行高、最宽 40 像素，每像素 2 位灰度，压缩后放进程序。
 
-只收用到的字。字形存在 firmware/ui/glyphs.bin 里随源码入库，构建不依赖本机字体；目录或界面里出现新字时，用系统字体
-补画一次并写回。想换字体或大小，改下面几个数，删掉 glyphs.bin 再构建。
+只收用到的字。字形存在 firmware/ui/glyphs.bin 里随源码入库；目录或界面里出现新字时，用 vendor/fonts 里的思源黑体
+（Noto Sans SC，SIL 开放字体许可）补画并写回，不用本机的字体，在哪台电脑上画出来都一样。想换字体或大小，改下面几个数，删掉
+glyphs.bin 再构建。
 """
 from __future__ import annotations
 
@@ -22,13 +23,14 @@ BYTES = WIDE * TALL // 4
 RECORD = struct.Struct(f"<HB{BYTES}s")
 ASCII = [chr(c) for c in range(0x20, 0x7F)]
 SCALE = 4
-FONTS_HAN = (("/System/Library/Fonts/STHeiti Medium.ttc", 1), ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2))
-FONTS_LATIN = (("/System/Library/Fonts/SFNS.ttf", 0), ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0))
+FONT = ROOT / "vendor/fonts/NotoSansSC-Medium.otf"
+LATIN, CHINESE = 34, 38                         # 西文和汉字各画多大
+OLDER = "们作修候圈外它宽幅弃归截才采集"          # 以前的字库里有、菜单现在用不到的：卡上那些 LUT 的名称可能是那时写的，拿掉会变成问号
 
 
 def needed() -> list[str]:
-    """目录里的全部文字，加上界面源码里的字符串。"""
-    text = [t for both in catalog.texts() for t in (both, catalog.english(both))]
+    """目录里的全部文字，加上界面源码里的字符串，还有 OLDER。"""
+    text = [OLDER, *(t for both in catalog.texts() for t in (both, catalog.english(both)))]
     for src in sorted((ROOT / "firmware/ui").glob("*.c")):
         code = re.sub(r"/\*.*?\*/|//[^\n]*", "", src.read_text(encoding="utf-8"), flags=re.S)
         text += re.findall(r'"((?:[^"\\\n]|\\.)*)"', code)
@@ -41,19 +43,8 @@ def needed() -> list[str]:
 
 # ---- 画字 --------------------------------------------------------------------
 def _han(ch: str) -> bool:
-    """汉字和全角标点。弯引号、乘号、间隔点跟着西文走，窄一些。"""
+    """汉字和全角标点。弯引号、乘号、间隔点不算。"""
     return unicodedata.east_asian_width(ch) in "WF"
-
-
-def _font(candidates, points):
-    from PIL import ImageFont
-    for path, index in candidates:
-        if Path(path).exists():
-            font = ImageFont.truetype(path, points * SCALE, index=index)
-            if path.endswith("SFNS.ttf"):
-                font.set_variation_by_name("Medium")
-            return font
-    raise SystemExit("没有可用的系统字体，无法补画新字")
 
 
 def _render(font, ch: str, digit: float) -> tuple[int, bytes]:
@@ -64,13 +55,18 @@ def _render(font, ch: str, digit: float) -> tuple[int, bytes]:
     ImageDraw.Draw(big).text(at, ch, fill=255, font=font, anchor="ls")
     left, top, right, bottom = big.getbbox() or (at[0], at[1], at[0], at[1])
     length = font.getlength(ch)
+    ends, deep = None, 2 * TALL + (ch == "|")               # 竖线比格子高一行，切掉也看不出来
     if _han(ch) and unicodedata.category(ch)[0] == "P":     # 全角标点只留半个字宽：前括号靠右，其余靠左
-        before, after = (8, 3) if unicodedata.category(ch) == "Ps" else (3, 9)
-        width, start = round((right - left) / SCALE) + before + after, left - before * SCALE
+        ends = (8, 3) if unicodedata.category(ch) == "Ps" else (3, 9)
+    elif not _han(ch) and length >= font.size:              # 弯引号、乘号、箭头在这个字体里也占一个字宽。中英文都用，两边留得一样窄
+        ends = 3, 3
+    if ends:
+        width, start = round((right - left) / SCALE) + sum(ends), left - ends[0] * SCALE
     else:                                                   # 数字等宽，数值变化时不跳动
-        width = HAN if _han(ch) else round((digit if ch.isdigit() else length) / SCALE) + 1
-        start = min(left, round(at[0] - (width * SCALE - length) / 2))      # j 的钩会伸到左边去
-    if width > WIDE or right > start + width * SCALE or top < TALL * SCALE or bottom > 2 * TALL * SCALE:
+        width = HAN if _han(ch) else round((digit if ch.isdigit() else length) / SCALE)
+        start = min(left, round(at[0] - (width * SCALE - length) / 2))      # j 的钩会伸到左边去，f 的会伸到右边去
+        width = max(width, -((start - right) // SCALE))
+    if width > WIDE or right > start + width * SCALE or top < TALL * SCALE or bottom > deep * SCALE:
         raise SystemExit(f"“{ch}”放不进 {WIDE}×{TALL} 的格子")
     px = big.crop((start, TALL * SCALE, start + WIDE * SCALE, 2 * TALL * SCALE)).resize((WIDE, TALL), Image.BOX).load()
     out = bytearray()
@@ -94,15 +90,23 @@ def widths() -> dict[str, int]:
     return {c: w for c, (w, _) in _load().items()}
 
 
+def draw(chars: list[str]) -> dict[str, tuple[int, bytes]]:
+    """照字体文件画这些字。"""
+    from PIL import ImageFont
+    out = {}
+    for points, group in ((LATIN, [c for c in chars if not _han(c)]), (CHINESE, [c for c in chars if _han(c)])):
+        font = ImageFont.truetype(str(FONT), points * SCALE)
+        digit = max(font.getlength(d) for d in "0123456789")
+        out.update({c: _render(font, c, digit) for c in group})
+    return out
+
+
 def glyphs() -> list[tuple[str, int, bytes]]:
     """按编码排序。补齐缺字，去掉不再使用的字。"""
     have, want = _load(), ASCII + needed()
-    for fonts, points, group in ((FONTS_LATIN, 36, [c for c in want if not _han(c)]), (FONTS_HAN, 38, [c for c in want if _han(c)])):
-        missing = [c for c in group if c not in have]
-        if missing:
-            font = _font(fonts, points)
-            digit = max(font.getlength(d) for d in "0123456789")
-            have.update({c: _render(font, c, digit) for c in missing})
+    missing = [c for c in want if c not in have]
+    if missing:
+        have.update(draw(missing))
     out = [(c, *have[c]) for c in sorted(want)]
     if {c: (w, g) for c, w, g in out} != _load():
         STORE.write_bytes(zlib.compress(b"".join(RECORD.pack(ord(c), w, g) for c, w, g in out), 9))

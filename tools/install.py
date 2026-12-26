@@ -1,7 +1,7 @@
 """首次安装的判断和执行：识别原厂相机、临时解锁，以及安装卡凭据。
 
 这里不写底座，也不改固件。USB 写入只做“让原厂 V2.90 的版本更新菜单在
-本次开机内可用”；断电就失效。真正的固件更新仍由用户在相机菜单确认。
+本次开机内可用”，改的都在内存里，取出电池就没有了。真正的固件更新仍由用户在相机菜单确认。
 """
 from __future__ import annotations
 
@@ -31,6 +31,9 @@ BASE_LOADER_CRC32 = 0x280DA92F
 BASE_REQUIRED_CAPS = 0xF
 READY_FILE = "install-ready.json"
 READY_SCHEMA = 1
+# 有几处改在原厂程序自己的内存里：电源开关不清空它，只有取出电池才会重新载入
+UNDO = ("不要执行版本更新。拔下 USB 线，关机，取出电池约 10 秒再装上：改动写在相机的内存里，只拨电源开关清不干净。"
+        "要再试，从进入服务模式重新开始。")
 
 
 class SetupError(CameraError):
@@ -171,7 +174,7 @@ def _require_camera(check: Check) -> None:
     if check.wireless:
         raise SetupError("Wi-Fi 或蓝牙仍在活动，先在相机里关闭它们，没有修改相机。")
     if check.base.kind == "compatible":
-        raise SetupError("这台相机已经装有兼容底座，不需要首次解锁；直接更换 S5_MOD.BIN 即可。")
+        raise SetupError("这台相机已经装有兼容底座，不需要首次解锁；用 ./s5 card 写新的 S5_MOD.BIN，再取一次电池。")
     if check.base.kind != "stock":
         raise SetupError(f"底座状态不明（{check.base.summary}），没有修改相机。")
 
@@ -204,22 +207,22 @@ def unlock(link) -> list[str]:
         old, new = link.write_u16_rmw(service.ADDR_MENU_INSN, 0xFFFF, 0x2104)
         lines.append(f"更新菜单入口 @{service.ADDR_MENU_INSN:#x}：{old:#06x} → {new:#06x}")
     except CameraError as exc:
-        raise SetupError(
-            f"解锁写入中断：{exc}。不要执行版本更新；关闭相机再开机即可清除本次临时状态。"
-        ) from exc
+        raise SetupError(f"解锁写入中断：{str(exc).split('。')[0]}。{UNDO}") from exc
+    except KeyboardInterrupt:
+        raise SetupError(f"解锁停在一半，可能已经写了一部分。{UNDO}") from None
 
     try:
         after = inspect(link)
     except CameraError as exc:
-        raise SetupError(
-            f"解锁后的整体检查失败：{exc}。不要执行版本更新；关闭相机再开机即可清除本次临时状态。"
-        ) from exc
+        raise SetupError(f"解锁后的整体检查失败：{str(exc).split('。')[0]}。{UNDO}") from exc
+    except KeyboardInterrupt:
+        raise SetupError(f"写完了，还没有检查就停下了。{UNDO}") from None
     if not after.anchors_ok or after.wireless:
-        raise SetupError("解锁后锚点或无线安全检查失败。不要执行版本更新；关闭相机再开机即可清除临时状态。")
+        raise SetupError(f"解锁后锚点或无线安全检查失败。{UNDO}")
     if after.base.kind != "stock":
-        raise SetupError("解锁后底座状态改变。不要执行版本更新；关闭相机再开机即可清除临时状态。")
+        raise SetupError(f"解锁后底座状态改变。{UNDO}")
     if not after.unlocked:
-        raise SetupError("解锁没有完整回读成立。不要执行版本更新；关闭相机再开机即可清除临时状态。")
+        raise SetupError(f"解锁没有完整回读成立。{UNDO}")
     lines.append("解锁已回读确认。不要关机：只拔 USB 线，保持开机，进入“设置 → 版本显示 → 固件更新”（名字也可能是“版本升级”）。")
     return lines
 
@@ -294,7 +297,7 @@ def require_ready(root: Path = ROOT) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise SetupError("没有可用的安装卡凭据：先在相机里的卡上运行 ./s5 install <卷名>。") from exc
+        raise SetupError("没有可用的安装卡凭据：先把卡插进读卡器，运行 ./s5 install /Volumes/卡名。") from exc
     if data.get("schema") != READY_SCHEMA:
         raise SetupError("安装卡凭据的格式不对；请重新运行 ./s5 install。")
     base_file, program = artifact_paths(root)
@@ -304,5 +307,5 @@ def require_ready(root: Path = ROOT) -> dict:
         except OSError as exc:
             raise SetupError(f"缺少当前构建的 {name}；请重新运行 ./s5 install。") from exc
         if got != (data.get("sizes", {}).get(name), data.get("hashes", {}).get(name)):
-            raise SetupError(f"{name} 在写卡后变过；请把当前构建重新写到卡上（./s5 install）。")
+            raise SetupError(f"{name} 在写卡后变过。相机关机，取出卡，运行 ./s5 install /Volumes/卡名 重新写一次，再从进入服务模式开始。")
     return data

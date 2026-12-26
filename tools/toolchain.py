@@ -17,7 +17,7 @@ from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
 from .thumb import encode_branch
 
 LLVM_VERSION = "22.1.8"
-LLVM = Path(os.environ.get("S5_LLVM", f"/opt/homebrew/Cellar/llvm@22/{LLVM_VERSION}/bin"))
+LLVM = Path(os.environ.get("S5_LLVM", "/opt/homebrew/opt/llvm@22/bin"))
 
 # 相机任务不保存浮点寄存器，所以禁止任何 VFP / NEON 指令。原厂是否允许非对齐访问没有证据，所以也不用。
 CPU = ["--target=armv7-none-eabi", "-mcpu=cortex-a7", "-mthumb", "-mno-movt", "-mfpu=none", "-mfloat-abi=soft",
@@ -41,9 +41,9 @@ def run(*cmd) -> str:
 def check_compiler() -> None:
     clang = LLVM / "clang"
     if not clang.exists():
-        raise BuildError(f"找不到 {clang}。需要 LLVM {LLVM_VERSION}，可用环境变量 S5_LLVM 指定所在目录。")
+        raise BuildError(f"找不到 {clang}。需要 LLVM {LLVM_VERSION}：brew install llvm@22。装在别处的话，用环境变量 S5_LLVM 指定它的 bin 目录。")
     if f"version {LLVM_VERSION}" not in run(clang, "--version"):
-        raise BuildError(f"编译器版本必须是 {LLVM_VERSION}，否则产物不可复现。")
+        raise BuildError(f"编译器版本必须是 {LLVM_VERSION}：别的版本编出来的程序，和核对过的不一样。装好以后，用环境变量 S5_LLVM 指定它的 bin 目录。")
 
 
 def compile_bitcode(sources: list[tuple[Path, str]], includes: list[Path], out: Path, defines=()) -> list[Path]:

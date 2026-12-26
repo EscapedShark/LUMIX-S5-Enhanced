@@ -8,14 +8,14 @@
 /* 原厂录像时的连续对焦靠“微动”：镜头每帧前后各挪一点，比较哪边更清楚，再把中心往那边移一小步。画面还只是有点糊时
  * 这很准，可是人一走动，一小步一小步就追不上了；糊透以后两边看起来一样糊，更不知道该往哪边走，还会锁在那里不动。
  * 微动时它也估距：比较两格糊得不一样的画面，算出镜头该在哪里。但它只拿来决定往哪边挪，每帧最多一个焦深；对着人脸时，
- * 估出来要往远处走的，一律不理会（0x06607186，大概是怕跑到背景上）。所以人往远处走时，它几乎从来不跟。
+ * 估出来要往远处走的，一律不理会（0x06607186，大概是怕跑到背景上）。所以人往远处走时，它只能靠微动一小步一小步地挪。
  *
  * 这里给它加一个线索：人脸框的大小。人离得越近，框越大；镜头从无穷远往前伸出的长度，也一样和距离成反比。所以框大了
  * 百分之几，微动的中心就该从无穷远算起也远出百分之几。我们只在原厂要移动的量上再加一段，微动照旧，细调还是它来做。
  *
  *   focus_frame   每帧一次，在原厂的状态机之前：看框、看估距、看清晰度，算出还要加多少（todo）；
  *   focus_locked  原厂锁定以后问还锁不锁时：有要加的，或者看着不对（像是人动了，或者锁在了糊的地方），就放开，它才会接着
- *                 微动、估距；
+ *                 微动，估距也才看得出糊了多少；
  *   focus_wobble  原厂正要下达这一帧的微动时：把 todo 加进中心的移动里，一次加不完就分几帧。原厂记着的“最清楚的位置”
  *                 也一起移，不然它一锁定，镜头就跳回我们加之前的地方。
  *
@@ -35,9 +35,9 @@
  *   比例，直接算出现在该在哪里，往那里靠；到了还是糊的，就不再拉着，听微动的。
  *   这时走错了，也要靠清晰度看出来。起步以后很快再看一眼，比起步时还糊，就回到起步的地方；框变了一下又停住，就和这一段里
  *   最清楚的时候比，糊得多就回到最清楚的地方。框一直在变时不比：人还在走，镜头落在后面，糊是正常的。
- *   前后晃的时候不要跟着晃。框总是晚的，跟着晃会越跟越反，停在正中反而最清楚。
+ *   前后晃的时候不要跟着晃。框总是晚的，跟着晃会越跟越反，所以想停在正中。晃得又宽又快时其实停不稳，还不如原厂。
  *
- * 长度都用镜头自己的单位。要不要动、最多动多少，都拿“一个焦深”来量，那是原厂按现在的光圈算好的。
+ * 长度都用镜头自己的单位。要不要动、最多动多少，都拿“一个焦深”来量，那是原厂按镜头最大的光圈算好的，收了光圈也不变。
  * 状态只属于对焦任务，三个钩子都在它里面依次运行，所以不需要锁。 */
 enum { /* 毫秒 */
     SAME_FRAME = 4, TOO_LONG = 500,
@@ -82,7 +82,7 @@ typedef struct {
     uint32_t went, run, doubt;          /* 毫秒：起步多久了；这一段走了多久；到了照比例算出来的地方，却还是糊的，有多久了 */
     uint32_t since, swings;             /* 毫秒：框上次掉头以来；接连掉了几次头 */
     bool known, on, judged;             /* 有一张认识的脸；正在跟；这一段复核过了 */
-    bool wobbles;                       /* 上次放开锁定以后，镜头真的微动过。有的镜头不用微动，放开了也只会从头扫一遍 */
+    bool wobbles;                       /* 上次放开锁定以后，镜头真的微动过。有的镜头不微动，放开了我们也帮不上 */
     int32_t side;                       /* 变糊时比值往哪边走：1 变大，-1 变小，0 看不出 */
     int32_t box, late;                  /* 框的大小，Q16，下面几行都是：平滑过的；更慢一拍的 */
     int32_t used, calm, box0;           /* 已经折算成移动的；平常的，和 rest 是一对；这一段开始时的 */
@@ -134,7 +134,8 @@ static int32_t by_now(void) {
 /* now 比 before 多了千分之几。 */
 static int32_t gain(int32_t now, int32_t before) { return (now - before) / max32(before / WHOLE, 1); }
 
-/* 原厂上一帧估出来的：差几格，0 是没有答案；镜头该在哪里。不在微动时，那里留着的是以前的。 */
+/* 原厂上一帧估出来的：差几格，0 是没有答案；镜头该在哪里。只看微动时的：锁定时它也估，可是镜头不动，前后两格糊得一样，
+ * 只会说正好。 */
 static int32_t estimate(uint32_t state, int32_t *goal) {
     const volatile uint8_t *zone = stock_af_zones + ZONE * (uint32_t)min32(stock_af_zone, ZONES - 1);
     *goal = *(const volatile int32_t *)(zone + GOAL);
@@ -162,7 +163,7 @@ static bool walking(void) {
     return abs32(said) > slight / 2 && (gone > 0) == (said > 0) && abs32(gone) * 2 > abs32(said);
 }
 
-/* 记着估距说的位置和那时的框，看人停住了没有。锁定时它不说话，那是因为画面没有变，也算停着。 */
+/* 记着估距说的位置和那时的框，看人停住了没有。锁定是因为画面没有变，也算停着。 */
 static void watch(uint32_t dt, uint32_t state) {
     Follow *f = &g_follow;
     if (!f->told) {
@@ -313,7 +314,7 @@ static void follow(uint32_t dt, int32_t at, int32_t turning) {
         f->mix1 = f->mix;
         f->best = f->past;
     }
-    f->suspect = f->sharp < max32(f->sharp0, f->sharp1) / 10 * 8;       /* 锁定以后不再估距。锁住了却比刚才糊，就放开再看看 */
+    f->suspect = f->sharp < max32(f->sharp0, f->sharp1) / 10 * 8;       /* 锁定以后估距看不出糊没糊。锁住了却比刚才糊，就放开再看看 */
     bool early = f->went < AGAIN;
     f->went += dt;
     if (!alone) {               /* 走错了，估距会说，就照它说的补回来了 */
@@ -430,7 +431,7 @@ static void frame(uint32_t dt) {
     bool usable = 0 < far && far < near && near <= UINT16_MAX;     /* 有的镜头不报行程，那里是很大的数 */
     bool movie = stock_recording || stock_imaging[MOVIE];          /* 拍照档位里也会连续对焦，那时不管；按下录像键就算录像 */
     bool ours = usable && movie && stock_af_continuous() == 1u;
-    bool zoomed = abs32(focal - f->focal) > max32(f->focal / 50, 1);   /* 变焦也会让框变大变小。报的数自己跳 1 毫米不算 */
+    bool zoomed = abs32(focal - f->focal) > max32(f->focal / 50, 1);   /* 变焦也会让框变大变小。差 2% 以内是报的数自己在跳，不算 */
     uint32_t box = ours ? face_size() : 0u;
     f->depth = max32((int32_t)stock_af_depth(), 1);
     uint32_t *lens = diag.focus_lens;

@@ -1,8 +1,7 @@
-// RULES-ACTIVE-GLOBAL
 #include <stdint.h>
 #include "s5_mod_abi.h"
 
-/* Permanent ~1.8 KB resident SD-card module loader linked at 0x070F8000 in 03_program.bin.
+/* Permanent ~2 KB resident SD-card module loader linked at 0x070F8000 in 03_program.bin.
  * - Zero FPU, zero heap, 8-byte AAPCS-aligned trampolines.
  * - Loads A:\S5_MOD.BIN (fallback B:\S5_MOD.BIN) into RWX RAM @ 0x07100000,
  *   verifies header + IEEE CRC32, cleans D-Cache, invalidates I-Cache, and calls entry.
@@ -438,7 +437,7 @@ int ldr_lv_style_gate(uint32_t style) {
     return ((orig_lv_style_fn)(uintptr_t)FN_ORIG_LV_STYLE)(style);
 }
 
-/* Hook 5: Inline eglSwapBuffers @ 0x064C3CDA (auto-loads S5_MOD.BIN + S5_CC.CFG once SD is mounted!) */
+/* Hook 5: Inline eglSwapBuffers @ 0x064C3CDA (auto-loads S5_MOD.BIN once SD is mounted!) */
 void ldr_egl_swap_overlay(uint32_t dpy, uint32_t surf) {
     volatile S5ModTable *tbl = ldr_get_table();
     volatile S5LoaderTelem *telem = ldr_get_telem();

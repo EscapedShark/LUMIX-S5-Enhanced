@@ -298,7 +298,7 @@ class ShortOfMemory(unittest.TestCase):
         return camera(prepare=fill)
 
     def test_stock_caches_make_room_for_the_menu(self):
-        """2026-12-21 真机上的情形：放掉几张缓存的图，菜单就能照常用整图画，不必退到分条。"""
+        """放掉几张缓存的图，菜单就能照常用整图画，不必退到分条。"""
         c = self.crowded(20_000, *[40_000] * 100).open_menu()
         c.key(DOWN)
         self.assertTrue(c.screen() == self.picture())

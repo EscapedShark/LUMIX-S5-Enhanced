@@ -59,7 +59,7 @@ FUNCTIONS = (
     ("first_line", 0x06746462, "7cb50024", "uint32_t", "uint32_t shift, uint32_t on", "11 号驱动模式从传感器的第几行开始读。shift 是离正中间几行"),
     ("crop", 0x0653D432, "2de9ff4f", "uint32_t", "const uint32_t *view, uint32_t aspect, uint32_t a, uint32_t b, uint32_t *size", "取景要裁多大，写到 size，也记在 crop_now"),
     ("settings_out", 0x06805A04, "2de9f04f", "uint32_t", "uint8_t *imaging, const void *settings", "把界面那边的设置换成成像设置"),
-    ("field_ratio", 0x0659A098, "7fb50528", "uint32_t", "uint32_t kind", "写等效焦距时，画面比整个传感器窄几倍，0x400 为 1 倍。kind 2、3 是录像，这时只认得逐像素的几种，别的都算 1 倍"),
+    ("field_ratio", 0x0659A098, "7fb50528", "uint32_t", "uint32_t kind", "写等效焦距时，画面比整个传感器窄几倍，0x400 为 1 倍。kind 2、3 是录像，这时只认得 APS-C 的几种，别的都算 1 倍"),
 
     ("burst_arm", 0x064A844C, "1f4870b5", "void", "void", "按 shutter_now 算出下一张之前的等待（存进 burst_frames），并通知快门。原厂关着中断调用"),
     ("burst_wait", 0x064A7FFA, "2de9f041", "uint32_t", "const uint32_t *shot, uint32_t electronic, uint32_t view, uint32_t extra", "下一张之前等几帧"),
@@ -70,10 +70,10 @@ FUNCTIONS = (
     ("af_brightness", 0x06605E9A, "55490020", "uint32_t", "void", "这一帧的亮度是不是正在变，变得厉害时对焦先等一等。原厂每帧进对焦的状态机之前问一次"),
     ("af_continuous", 0x065FAA14, "cd490020", "uint32_t", "void", "1：正在连续对焦，没有半按快门。拍照档位里也可能是 1"),
     ("af_locked", 0x065FE2C0, "2de9f05f", "uint32_t", "void", "锁定以后每帧问一次对焦接着做什么：4 继续锁着，0 放开"),
-    ("af_depth", 0x0661329A, "8d4810b5", "uint32_t", "void", "现在这档光圈的一个焦深，用镜头的单位，最小 1"),
+    ("af_depth", 0x0661329A, "8d4810b5", "uint32_t", "void", "镜头开到最大光圈时的一个焦深，用镜头的单位，最小 1。收了光圈也还是这个数：原厂用的时候，再乘现在的 f 值，除以镜头最大的"),
     ("lens_range", 0x0665D1FC, "014600b5", "int32_t", "uint32_t index", "镜头行程上的几个位置：1 无穷远，10 最近。越近数越大"),
     ("lens_step", 0x0665CE94, "10b504f0", "uint32_t", "void", "镜头自己报的：一帧里最多走多远。不知道时 0xFFFF"),
-    ("lens_focal", 0x066569C2, "10b5eff6", "uint32_t", "void", "焦距，毫米"),
+    ("lens_focal", 0x066569C2, "10b5eff6", "uint32_t", "void", "焦距，单位是 0.1 毫米"),
 
     ("lut_stage", 0x065251C0, "2de9f041", "void", "const uint8_t *settings, void *out", "准备图像处理里“三维 LUT”这一级的参数。settings 是这一帧的全部设置，[8] 为照片格调，[0x28] 为创意滤镜"),
 
@@ -117,7 +117,7 @@ VARIABLES = (
     ("card_driver", 0x08AA702C, "uint32_t[2]", "两个卡槽的驱动函数表"),
     ("view_requests", 0x08AABA48, "uint32_t[20]", "谁在请求取景：0 没有，1 正在用，2 要求重新套用一次；第 0 个为平常的取景"),
     ("view_switching", 0x08AABA34, "uint32_t", "非 0：正在切换取景模式"),
-    ("imaging", 0x090C9408, "uint8_t[0x190]", "成像设置：[0xA6] 非 0 为录像档位；[0xB3] 图像区域，0 全画幅、1 APS-C、2 逐像素；[0x187] 录像帧率；[0x18A] 录像尺寸"),
+    ("imaging", 0x090C9408, "uint8_t[0x190]", "成像设置：[0xA6] 非 0 为录像档位；[0xB3] 图像区域，0 全画幅、1 逐像素、2 APS-C；[0x187] 录像帧率；[0x18A] 录像尺寸"),
     ("crop_now", 0x08AB1694, "uint32_t[2]", "现在的裁切：宽、高"),
     ("encoder_4k48", 0x06A09130, "uint32_t[29]", "4K 47.95p 10bit 200M 的编码参数"),
     ("encoder_54k30", 0x06A08B4C, "uint32_t[29]", "5.4K 29.97p 的编码参数。S5 没有这个规格，每秒的像素数和 5376×2240 的 47.95p 一样"),

@@ -10,7 +10,8 @@ struct Plug: Equatable {
 
     /// 写在“接上相机”下面的话。late：这样已经有一会儿了。
     func hint(late: Bool) -> String {
-        if let device = devices.first { return late ? "手机认出了 \(device)，系统却没有把它交给 App。关开一次相机，再插一次线。" : "手机认出了 \(device)，正在连接" }
+        if let camera = devices.first(where: Lumix.named) { return late ? "手机认出了 \(camera)，系统却没有把它交给 App。关开一次相机，再插一次线。" : "手机认出了 \(camera)，正在连接" }
+        if let other = devices.first { return "手机上接着 \(other)，还没有看到相机。看看相机开机没有，“USB 模式”是不是 PC(Tether)。" }
         if wired { return late ? "线接通了，那头没有相机回应。看看相机开机没有，“USB 模式”是不是 PC(Tether)。" : "线接通了，正在等相机回应" }
         return "手机的 USB 口上还没有东西。已经插着线的话，拔下来，把插头翻个面再插。"
     }

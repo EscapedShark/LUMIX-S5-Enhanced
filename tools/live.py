@@ -1,4 +1,4 @@
-"""把相机拍的一段短视频（最好是 6K/4K 预连拍）做成实况照片。
+"""把相机拍的一段短视频（最好是 6K/4K 照片的“快门前连拍”）做成实况照片。
 
 苹果的实况照片是一张照片加一段 MOV：两个文件里写着同一个标识，MOV 里另有一条元数据轨标出静帧在哪一刻。
 安卓的动态照片是一个 JPEG：文件尾部接着 MP4，XMP 里写明长度和静帧的时刻。
@@ -32,11 +32,11 @@ def _segments(jpeg: bytes) -> list[tuple[int, int, int]]:
     if jpeg[:2] != b"\xff\xd8":
         raise LiveError("不是 JPEG 照片")
     at, out = 2, []
-    while jpeg[at:at + 1] == b"\xff" and jpeg[at + 1] != 0xDA:
+    while len(jpeg) >= at + 4 and jpeg[at] == 0xFF and jpeg[at + 1] != 0xDA:
         size, = struct.unpack_from(">H", jpeg, at + 2)
         out.append((jpeg[at + 1], at, at + 2 + size))
         at += 2 + size
-    if not out or jpeg[at:at + 1] != b"\xff":
+    if not out or len(jpeg) < at + 4 or jpeg[at] != 0xFF:
         raise LiveError("JPEG 照片不完整")
     return out
 
@@ -52,7 +52,10 @@ def tag_photo(jpeg: bytes, identifier: str) -> bytes:
     note = apple_note(identifier)
     for mark, start, end in _segments(jpeg):
         if mark == 0xE1 and jpeg[start + 4:start + 10] == b"Exif\0\0":
-            tiff = _set_note(bytearray(jpeg[start + 10:end]), note)
+            try:
+                tiff = _set_note(bytearray(jpeg[start + 10:end]), note)
+            except struct.error:                    # 里面写的位置超出了这一段
+                raise LiveError("照片的 Exif 坏了，写不进标识") from None
             break
     else:                                           # 没有 Exif：建一个最小的，放在最前面
         start = end = 2
@@ -80,6 +83,8 @@ def _set_note(tiff: bytearray, note: bytes) -> bytes:
             tiff += b"\0" * (len(tiff) % 2)
             where = len(tiff)
             tiff += note
+        elif where + size > len(tiff):
+            raise LiveError("照片的 Exif 坏了，写不进标识")
         else:
             tiff[where:where + len(note)] = note
         struct.pack_into(order + "HHII", tiff, at, MAKER_NOTE, 7, len(note), where)
@@ -117,13 +122,16 @@ def motion_photo(jpeg: bytes, video: bytes, still: float) -> bytes:
 
 # ---- 视频和静帧 --------------------------------------------------------------
 
-def _run(*args) -> str:
-    """用到苹果框架的部分。"""
+def helper() -> Path:
+    """用到苹果框架的部分，是一个单独的小程序。"""
     try:
-        helper = swift.program("live", [HELPER], "-suppress-warnings")
+        return swift.program("live", [HELPER], "-suppress-warnings")
     except swift.SwiftError as e:
         raise LiveError(str(e)) from None
-    r = subprocess.run([str(helper), *map(str, args)], capture_output=True, text=True)
+
+
+def _run(*args) -> str:
+    r = subprocess.run([str(helper()), *map(str, args)], capture_output=True, text=True)
     if r.returncode:
         raise LiveError(r.stderr.strip() or "原因不明")
     return r.stdout.strip()
@@ -143,7 +151,7 @@ def make(video: Path, folder: Path, photo: Path | None = None, at: float | None 
     names = [f"{name}.JPG", f"{name}.MOV"] + ([f"{name}_MP.jpg"] if android else [])
     taken = [n for n in names if (folder / n).exists()]
     if taken:
-        raise LiveError(f"{folder} 里已经有 {'、'.join(taken)}")
+        raise LiveError(f"{folder} 里已经有 {'、'.join(taken)}，没有覆盖。先把它们挪走，或者用 --to 放到别的文件夹")
     with tempfile.TemporaryDirectory(prefix=".s5-live-", dir=folder) as t:
         still, movie, both = (Path(t) / n for n in (names + [""])[:3])
         clip = Path(t) / "clip.mp4"

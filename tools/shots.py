@@ -43,6 +43,6 @@ def take(out: Path) -> list[Path]:
             c.key(DOWN)
         c.key(OK)
         shot("确认")
-        c.key(OK)
+        c.run(600), c.key(OK)                   # 出来半秒后才能确认
         shot("恢复之后")
     return made

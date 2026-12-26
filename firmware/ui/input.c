@@ -15,6 +15,7 @@
 #define SHUTTER 0x300u          /* 原始按键状态里的半按与全按 */
 #define VERIFY_MS 1000u
 #define RETRY_MS 10000u         /* 上次没写成功：隔这么久再试，免得每次按键都卡一下 */
+#define CONFIRM_MS 500u         /* 确认页出来这么久以后才能确认：连按、连点时，最后一下本来不是冲它去的 */
 
 enum { TAP_SLOP = 14, STEP = 34 };
 enum { ON_NOTHING, ON_PAGES, ON_ROW };
@@ -80,11 +81,10 @@ static void go_to_row(uint8_t row) {
 
 static void change_value(uint8_t id, int32_t step) {
     uint32_t count = k_settings[id].count, value = keep.settings.v[id];
-    if (id == S_COLOR_LUT && !step) {
-        value = lut_next_series((uint8_t)value); /* 有几十个，SET 一组一组地跳 */
+    if (id == S_COLOR_LUT) {
+        value = step ? lut_step((uint8_t)value, step) : lut_next_series((uint8_t)value); /* 有几十个，SET 一组一组地跳 */
     } else {
-        do value = (value + (step < 0 ? count - 1u : 1u)) % count;
-        while (id == S_COLOR_LUT && !lut_exists((uint8_t)value)); /* 跳过“未选”和卡上没有的 */
+        value = (value + (step < 0 ? count - 1u : 1u)) % count;
     }
     ui_edit();
     settings_set(id, (uint8_t)value);
@@ -93,19 +93,40 @@ static void change_value(uint8_t id, int32_t step) {
     features_settle();
 }
 
-static void save(void) {
+/* 写卡，并显示结果。 */
+static void write_card(void) {
     bool ok = settings_save();
     ui_edit();
-    ui_notice(ok ? NOTICE_SAVED : NOTICE_SAVE_FAILED);
+    ui_notice(ok ? keep.save_failed ? NOTICE_OTHER_FAILED : NOTICE_SAVED : keep.spare == SPARE_SAVED ? NOTICE_SAVED_SPARE : NOTICE_SAVE_FAILED);
+    ui_edited();
+}
+
+/* 录像中不读写卡，视频正往上面写。记成还没保存，录完回到取景，由 housekeeping() 补上。 */
+static void save(void) {
+    settings_touch();
+    if (!stock_recording) {
+        write_card();
+        return;
+    }
+    ui_edit();
+    features_apply(); /* 只是记着录完要再看一次，画面上的“录完会自动保存”到时候才会换掉 */
+    ui_notice(NOTICE_SAVE_LATER);
     ui_edited();
 }
 
 static void reload(void) {
-    lut_start(keep.drive);
+    if (stock_recording) {
+        ui_edit();
+        ui_notice(NOTICE_RELOAD_LATER);
+        ui_edited();
+        return;
+    }
     ui_edit();
-    bool ok = settings_reload();
-    features_apply(); /* 设置没读到时，LUT 文件也可能换了 */
-    ui_notice(ok ? NOTICE_RELOADED : NOTICE_RELOAD_FAILED);
+    int32_t unknown = settings_reload();
+    if (unknown >= 0 || card_has(keep.drive, LUT_FILE)) lut_start(keep.drive); /* 设置没读到时，LUT 文件也可能换了；卡拿走时，已经读进来的留着 */
+    features_apply();
+    if (unknown > 0) ui.lines = (uint8_t)min32(unknown, 255);
+    ui_notice(unknown < 0 ? NOTICE_RELOAD_FAILED : unknown ? NOTICE_UNKNOWN_LINES : NOTICE_RELOADED);
     ui_edited();
     features_settle();
 }
@@ -118,7 +139,11 @@ static void reset(void) {
     ui_notice(NOTICE_RESET);
     ui_edited();
     features_settle();
-    if (!settings_save()) save(); /* 再试一次，并显示结果 */
+    if (!stock_recording && !settings_save()) write_card(); /* 再试一次，并显示结果 */
+}
+
+static void confirm(void) {
+    if (overlay_seen_ms() >= CONFIRM_MS) reset();
 }
 
 /* 左右、SET 或点按当前行。step 为 0 表示确认。 */
@@ -156,7 +181,7 @@ static void press(uint32_t key) {
         return;
     }
     if (ui.view == VIEW_CONFIRM) {
-        if (what == OK) reset();
+        if (what == OK) confirm();
         else if (what == BACK) show_view(VIEW_MENU);
         return;
     }
@@ -230,7 +255,7 @@ static void housekeeping(void) {
         lut_start(keep.drive);
         features_apply();
     }
-    if (keep.unsaved && (!keep.save_failed || now - g_saved_ms >= RETRY_MS)) {
+    if (keep.unsaved && (keep.spare == SPARE_NOT_TRIED || now - g_saved_ms >= RETRY_MS)) {
         g_saved_ms = now;
         (void)settings_save();
     }
@@ -293,7 +318,7 @@ static void touch_down(int32_t w, int32_t h, int32_t x, int32_t y) {
         break;
     case HIT_HELP: show_view(VIEW_HELP); break;
     case HIT_EXIT: ui_close(); break;
-    case HIT_CONFIRM: reset(); break;
+    case HIT_CONFIRM: confirm(); break;
     case HIT_CANCEL:
     case HIT_BACK: show_view(VIEW_MENU); break;
     default: break;
