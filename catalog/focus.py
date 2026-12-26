@@ -8,6 +8,10 @@ GROUPS = (
         Call(0x06606A18, 0x065FE2C0, "focus_locked"),
         Insert(0x066114D2, 0x03A4F8A4, "focus_wobble"),         # strh.w r0,[r4,#0x3a4]：这一帧微动的中心移动多少
     )),
+    # 上面三处只在连续对焦时才走得到；半按快门、锁住焦点、手动对焦时也要记，所以另接一处，在 0x0661247A 返回以后，见 firmware/features/focuslog.c
+    Group("focus_log", "对焦记录：每帧对焦做完以后，把这一帧记进内存", (
+        Call(0x065008EA, 0x067080B4, "focus_log"),
+    )),
 )
 
 FACE_FOLLOW = Setting("focus.face", T("人脸追焦（实验）", "Face follow (beta)"), (
@@ -18,3 +22,12 @@ FACE_FOLLOW = Setting("focus.face", T("人脸追焦（实验）", "Face follow (
     T("只对松下自家的 L 卡口镜头有用，适马等镜头开了也没有变化。拍照和手动对焦不变。",
       "Panasonic L-mount lenses only; no effect with Sigma and others, in photos or in manual focus.")),
     needs={ANY: ("face_follow",)})
+
+FOCUS_LOG = Setting("focus.log", T("对焦记录（测试用）", "Focus log (test)"), (
+    T("录像时把每一帧的对焦记在相机内存里，不写存储卡。只是用来测试人脸追焦，平时请关着。",
+      "For testing Face follow. Keeps a record of the focus of every video frame in memory, not on the card. Normally leave it off."),
+    T("只记录，不动镜头：人脸追焦关着时，记的就是原厂自己的对焦。",
+      "It only records and never moves the lens. With Face follow off, it records the factory focus."),
+    T("能放最后 4096 帧，24p 约 170 秒。关机以后还在，取出电池就没有了，请先接电脑读出来。",
+      "Holds the last 4096 frames, about 170 seconds at 24p. Switching off keeps it, removing the battery erases it, so read it out over USB first.")),
+    needs={ANY: ("face_follow", "focus_log")})

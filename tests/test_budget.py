@@ -8,6 +8,7 @@ import catalog
 from tools import layout
 from tests.camera import BACK, DOWN, INFO, NEXT, PREVIOUS, RIGHT, UC_ARM_REG_CPSR, UC_HOOK_CODE, Camera, program
 from tests.focus import Shot, path
+from tests.focuslog import Take
 from tests.helpers import camera, settings_file, turn
 from tests.video import APSC, K59, P48, P50, P60, UHD, Recorder
 
@@ -65,7 +66,7 @@ class Language(Limited):
 class Budget(Limited):
     def test_load(self):
         c = Camera()
-        self.within(690_000, c, c.load)                 # 主要是核对整个程序，每 1 KB 约 1,000 条；再把变量清零
+        self.within(840_000, c, c.load)                 # 主要是核对整个程序，每 1 KB 约 1,000 条；再把变量清零，对焦记录要留 127 KB，清它就占了 12 万条
 
     def test_closed_menu_costs_nothing_noticeable(self):
         c = camera(BUSY)
@@ -105,6 +106,18 @@ class Budget(Limited):
             self.within(limit, s, s.frame)
         s = Shot({}, toward).run(3.0)
         self.assertEqual(s.count(s.frame), 0, "关着的时候，原厂走不到我们这里")
+
+    def test_focus_log(self):
+        """对焦记录每帧多花的，不管追焦开没开都差不多。没有在录像时几乎不花时间。"""
+        toward = path((0, 5), (1.5, 5), (4, 2))
+        for values, filming, idle in (({"focus.log": 1}, 880, 385), ({"focus.face": 1, "focus.log": 1}, 1900, 1420)):
+            s = Take(values, toward).run(2.0)
+            for _ in range(24):
+                self.within(filming, s, s.frame)
+            s.rolling = lambda t: False
+            s.run(0.2)
+            for _ in range(6):
+                self.within(idle, s, s.frame)
 
     def test_interrupts_are_never_off_for_long(self):
         """关着中断时，这个核心上别的任务全停着。"""

@@ -19,11 +19,11 @@ from unicorn.arm_const import (UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_ARM_REG_
 
 from tests.camera import ALIAS, IMG, RAM, SCRATCH, STACK, STOP, VAR, info
 from tests.helpers import camera
-from tools import camera as usb
-from tools import layout, stock
+from tools import focuslog, layout, stock
 
 EACH_FRAME, AF_START, LENS_START, LENS_STEP = 0x0661247A, 0x0661EAC8, 0x064A239C, 0x0665CE94
 ON_FRAME, ON_LOCK, ON_WOBBLE = 0x06605F48, 0x06606A18, 0x066114D2           # 三个钩子接入的地方
+ON_LOG = 0x065008EA                                     # 对焦做完以后，对焦记录接入的地方
 FAR, INFINITY, NEAREST, NEAR = 1000, 1050, 3950, 4000   # 镜头行程：远端、无穷远、最近、近端
 GO, MOVE, WOBBLE, STEP = 28, 29, 30, 31                 # 给镜头的命令
 WINDOWS = 74                                            # 清晰度硬件的窗口数
@@ -305,15 +305,24 @@ class Desk:
     GRADUAL = "box", "sharp", "fine", "near", "lens"
 
     def __init__(self, **first):
-        self.c = c = camera({"focus.face": 1})
+        self.c = c = camera({"focus.face": 1, "focus.log": 1})
         c.answers = dict(ANSWERS)
+        self.noted = True               # 这一帧记过了
         c.w8(VAR["recording"], 1)
         c.w16(VAR["af_area"], 0x2004)
         self.now = {**dict(box=100, sharp=8000, fine=8000, near=0, goal=None, lens=2050, state=2, face=1, zone=0), **first}
         self.moves = False
 
+    def note(self):
+        """原厂做完这一帧的对焦，轮到对焦记录。"""
+        if not self.noted:
+            self.c.call_site(ON_LOG)
+        self.noted = True
+
     def frame(self):
         c, r = self.c, self.now
+        self.note()
+        self.noted = False
         c.tick(self.EACH)
         c.write(VAR["af_sharp"], struct.pack("<2I", round(r["sharp"]), round(r["fine"])))
         c.w16(VAR["face_box"] + 4, round(r["box"]))
@@ -366,7 +375,8 @@ class Desk:
 
     def row(self, name):
         """最后一帧的记录里的一列。"""
-        return usb.focus_frames(self.c.read)[-1][usb.FOCUS_COLUMNS.index(name)]
+        self.note()
+        return getattr(focuslog.read(self.c.read).clips[-1].frames[-1], next(k for k, title in focuslog.COLUMNS if title == name))
 
     def count(self, name): return self.c.diag("focus_" + name)
 

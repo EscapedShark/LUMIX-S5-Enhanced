@@ -61,7 +61,7 @@ class Report(unittest.TestCase):
         c = camera({"video.cinema": 1}).open_menu()
         c.key(DOWN), c.key(RIGHT), c.key(BACK)
         text = usb.report(c.read)
-        for part in ("已载入（卡槽 1），错误：无", "与本地构建一致", "有改动还没写卡", "解除录制限时：开", "V-Log 零锐化零降噪：开", "打开菜单次数：1", "自行呈现的帧数：2"):
+        for part in ("已载入（卡槽 1），错误：无", "和电脑上的源码是同一版", "有改动还没写卡", "解除录制限时：开", "V-Log 零锐化零降噪：开", "打开菜单次数：1", "自行呈现的帧数：2"):
             self.assertIn(part, text)
 
     def test_why_the_settings_are_not_on_the_card(self):
@@ -158,24 +158,6 @@ class Report(unittest.TestCase):
         whole = program()
         for data, why in ((whole[:9000] + bytes([whole[9000] ^ 1]) + whole[9001:], "主程序校验不符"), (whole[:20000], "主程序没有读完")):
             self.assertRegex(usb.report(Camera({layout.PROGRAM_FILE: data}).load().read), f"程序没有载入（卡槽 1），错误：{why}$")
-
-    def test_no_focus_to_save_when_it_is_not_our_version(self):
-        """没有载入时那块内存是乱的；版本不同时，位置对不上。"""
-        self.assertRaisesRegex(usb.CameraError, "不是这一版程序", usb.focus_frames, Camera(with_program=False).load().read)
-        c = camera()
-        c.w32(layout.DIAG_AT + 4, c.r32(layout.DIAG_AT + 4) + 4)
-        self.assertRaisesRegex(usb.CameraError, "不是这一版程序", usb.focus_frames, c.read)
-
-    def test_where_the_focus_was_saved(self):
-        """没有记下对焦就说一声，不留一个空的表格；存好了写出在哪里，不带用户名。"""
-        c = camera()
-        with tempfile.TemporaryDirectory() as t, mock.patch.object(usb, "Link") as link, mock.patch.object(Path, "home", lambda: Path(t).resolve()):
-            link.return_value.__enter__.return_value.read, out = c.read, Path(t).resolve() / "对焦.csv"
-            code, _, err = s5("cam", out)
-            self.assertEqual((code, "没有逐帧对焦可存" in err, out.exists()), (1, True, False))
-            c.w32(layout.DIAG_AT + dict((name, at) for name, at, *_ in usb.diag_fields())["focus_frames"], 3)
-            code, said, _ = s5("cam", out)
-            self.assertEqual((code, said.splitlines()[-1], len(out.read_text(encoding="utf-8-sig").splitlines())), (0, "最后 3 帧的对焦存到了 ~/对焦.csv", 4))
 
 
 class Jpeg(unittest.TestCase):

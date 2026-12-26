@@ -176,7 +176,7 @@ To go back to the previous program version, run `open "$HOME/Library/Application
 
 ## All features
 
-There are 6 pages and 19 settings, plus 4 actions on the Setup page. Enhanced features are off by default; changes take effect at once and are written to `S5X.TXT` when you return to Live View. Every value and all help are in the [feature list](docs/features.md).
+There are 6 pages and 20 settings, plus 4 actions on the Setup page. Enhanced features are off by default; changes take effect at once and are written to `S5X.TXT` when you return to Live View. Every value and all help are in the [feature list](docs/features.md).
 
 | Menu page | Feature | What it does and what to know |
 |---|---|---|
@@ -187,6 +187,7 @@ There are 6 pages and 19 settings, plus 4 actions on the Setup page. Enhanced fe
 | Video | V-Log unprocessed | With V-Log's Sharpness and Noise Reduction at 0, the lowest: no sharpening, no 2D noise reduction. 3D NR goes off too, in every photo style. For grading; leave it off for footage used as it is. |
 | Video | Disable 3D NR | Turns off multi-frame 3D noise reduction; motion in the shadows smears less, grain is more visible at high ISO. |
 | Video | Face follow (beta) | Experimental. In video with continuous AF, the lens keeps up better when people walk or lean toward or away from you; needs a detected face. With an 85mm f/1.8 or similar, turn it off for sitting and talking. Works only with Panasonic's own L-mount lenses: it relies on the small back-and-forth movement they focus with. Sigma and other lenses do not move that way, so nothing changes. Only tested on a computer so far. |
+| Video | Focus log (test) | Keeps a record of the focus of every video frame in the camera's memory. It never writes to the card or moves the lens. For testing Face follow only; normally leave it off. Holds the last 4096 frames, about 170 seconds at 24p. Switching off keeps it, removing the battery erases it. |
 | Video | Rec Quality list | Tidies the Rec Quality list (MOV): As is / Sorted / Factory / Cinema; the mode in use is never hidden. |
 | Color | Apply LUT | Main switch, off by default. Photos, video and Live View get the LUT only while it is on; turning it off restores the camera's colors at once and keeps the LUT and strength. See the highlight above. |
 | Color | LUT | 40 built in + 8 custom slots; applies to photos, video and Live View. The V-Log group is for V-Log Photo Style only; not with HLG or Filter Effect. See the highlight above. |
@@ -238,6 +239,8 @@ You get a JPG and a MOV; drag both into the Mac Photos app and they become one L
 | `./s5 unlock [--apply]` | Read-only check in service mode; `--apply` temporarily unlocks the update entry for this boot. |
 | `./s5 rescue <official S5___V29.bin> /Volumes/CARD` | Makes the official V2.90 `MC801.upd` rescue card; not for everyday use. |
 | `./s5 cam` | Read-only view of the camera state in USB service mode. |
+| `./s5 cam focus.csv` | Also saves the focus log: one table per frame, one per clip, and the raw memory as `focus.mem`. The last lines list the clips that were saved; do not remove the battery until they match what you filmed. `./s5 cam focus.mem` decodes it again without the camera. |
+| `./s5 focus focus.csv <folder of clips>` | Matches the focus log to the footage: finds the face in every frame and works out how long it was sharp (walking in and walking away separately, not counting time with the back turned), how late the face box is and how good the distance estimate is. Read-only. Not yet tried on footage of real people. |
 
 If the card name contains a space, put quotes around it: `./s5 card '/Volumes/NO NAME'`.
 

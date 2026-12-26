@@ -305,27 +305,84 @@ def cmd_rescue(args) -> int:
 
 
 def cmd_cam(args) -> int:
-    """只读查看相机状态（USB 服务模式）；./s5 cam <文件>.csv 顺便存下最后几秒录像的逐帧对焦；./s5 cam <地址> <字节数> <文件> 另存一段内存"""
-    from . import camera
+    """只读查看相机状态（USB 服务模式）；./s5 cam <文件>.csv 顺便存下对焦记录；./s5 cam <地址> <字节数> <文件> 另存一段内存"""
+    from . import camera, focuslog, layout
+    path = Path(args[0]) if len(args) == 1 else None
     try:
         at, size = (int(args[0], 16), int(args[1], 0)) if len(args) == 3 else (0, 1)
-        if len(args) not in (0, 3) and not (len(args) == 1 and args[0].endswith(".csv")) or at < 0 or size < 1 or at + size > 0xFFFFFC00:
+        if len(args) not in (0, 1, 3) or path and path.suffix not in (".csv", ".mem") or at < 0 or size < 1 or at + size > 0xFFFFFC00:
             raise ValueError
     except ValueError:
-        print("用法：./s5 cam，或 ./s5 cam <文件>.csv，或 ./s5 cam <十六进制地址> <字节数> <文件>", file=sys.stderr)
+        print("用法：./s5 cam，或 ./s5 cam <文件>.csv，或 ./s5 cam <文件>.mem，或 ./s5 cam <十六进制地址> <字节数> <文件>\n"
+              "  .csv  另存对焦记录：逐帧一份，每段一份，还有原始的内存（.mem）\n"
+              "  .mem  不接相机，把以前存下的内存重新解一遍", file=sys.stderr)
         return 2
+    if path and path.suffix == ".mem":
+        return _save_focus(camera.Memory.load(path), path.with_suffix(".csv"))
+    if path and (taken := [p.name for p in (path, focuslog.beside(path), path.with_suffix(".mem")) if p.exists()]):
+        raise camera.CameraError(f"已经有 {'、'.join(taken)}，换一个名字：以前存下的不覆盖")
+    if path and not os.access(path.parent, os.W_OK):
+        raise camera.CameraError(f"{path.parent} 这个文件夹不存在，或者不能往里写")
     with camera.Link() as link:
         if len(args) == 3:
             Path(args[2]).write_bytes(link.read(at, size))
             return 0
-        print(camera.report(link.read))
-        if args:
-            rows = camera.focus_frames(link.read)
-            if not rows:
-                raise camera.CameraError("没有逐帧对焦可存。先打开“人脸追焦（实验）”录一段，不取电池，再进服务模式来取")
-            out = Path(args[0])
-            out.write_text("".join(",".join(map(str, r)) + "\n" for r in (camera.FOCUS_COLUMNS, *rows)), encoding="utf-8-sig")        # 带标记，表格软件才认得出中文
-            print(f"\n最后 {len(rows)} 帧的对焦存到了 {_plain(str(out.resolve()))}")
+        memory = camera.Memory(link)
+        if not path:
+            print(camera.report(memory.read))
+            return 0
+        print("在读，大约十五秒。读完以前别拔线。", flush=True)
+        try:                        # 我们的变量整块读下来，先原样存好：后面解得对不对，都还能重来
+            memory.read(layout.LOADER_TABLE, 12)
+            memory.read(layout.RAM_AT, layout.KEEP_AT + camera.BLOCK - layout.RAM_AT)
+        except camera.CameraError as e:
+            raise camera.CameraError(f"{e}。记录还在相机里：先别取电池，重新插上线再运行一次") from None
+        memory.save(path.with_suffix(".mem"))
+        try:
+            camera.view(memory.read)
+        except camera.CameraError:  # 只少了“取景”那一行
+            pass
+    memory.link = None              # 从这里起只看读下来的
+    memory.save(path.with_suffix(".mem"))
+    return _save_focus(memory, path, fresh=True)
+
+
+def _save_focus(memory, path: Path, fresh=False) -> int:
+    """内存已经在手里：打印小结，存成表格。最后几行说清楚存下了没有，存的是哪几段：看着它决定能不能取电池。fresh：内存是这一次才读下来的。"""
+    from . import camera, focuslog
+    print(camera.report(memory.read))
+    saved = path.with_suffix(".mem")
+    if not camera.readable(memory.read):
+        print(f"\n对焦记录解不开。内存已经存在 {saved.name}：换到编出那一版程序的源码，再运行 ./s5 cam {_plain(str(saved))}", file=sys.stderr)
+        return 1
+    log, other = focuslog.read(memory.read), camera.other_version(memory.read)
+    if not any(c.frames for c in log.clips):
+        if fresh and not other:
+            saved.unlink()          # 里面没有要留的，下次好用同一个名字
+        print("\n没有记到任何一段，没有存表格。看看上面“设置”里，“对焦记录（测试用）”是不是开着；开着也没有，就是取过电池，或者电池用光过，那几段要重拍"
+              + (f"。不过{other}，不是同一版，也可能是没有读对。原始的内存在 {saved.name}" if other else ""), file=sys.stderr)
+        return 1
+    tables = focuslog.save(log, path)
+    print("\n" + "\n".join([f"存好了：{'、'.join(p.name for p in tables)}，原始的内存在 {saved.name}。几个文件放在一起，不要改名。和拍的对一下：", *focuslog.roll(log)]))
+    if other:
+        print(f"\n注意：{other}，不是同一版，上面的数可能是错的。原始的内存没有错：换到编出那一版程序的源码，再运行 ./s5 cam {_plain(str(saved))}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_focus(args) -> int:
+    """对焦记录和成片对上：./s5 focus 对焦.csv <放录像的文件夹>。逐帧找脸，一段要一两分钟"""
+    if len(args) != 2 or not args[0].endswith(".csv"):
+        print("用法：./s5 focus 对焦.csv <放录像的文件夹>。对焦.csv 是 ./s5 cam 存下的", file=sys.stderr)
+        return 2
+    from . import focusfilm, focuslog
+    table, folder = map(Path, args)
+    if not folder.is_dir():
+        raise focusfilm.FilmError(f"没有 {folder} 这个文件夹")
+    text = "\n".join(focusfilm.run(table, folder, focuslog.load(table), lambda line: print(line, flush=True)))
+    result = table.with_name(f"{table.stem}-结果.txt")
+    result.write_text(text.strip() + "\n", encoding="utf-8")
+    print(f"{text}\n\n存在 {_plain(str(result))}")
     return 0
 
 
@@ -358,6 +415,7 @@ def main() -> int:
     try:
         from .camera import CameraError
         from .card import CardError
+        from .focusfilm import FilmError
         from .generate import CatalogError
         from .live import LiveError
         from .lut import LutError
@@ -368,7 +426,7 @@ def main() -> int:
         return _not_ready(e)
     try:
         return COMMANDS[sys.argv[1]](sys.argv[2:])
-    except (BuildError, CatalogError, CardError, CameraError, LiveError, LutError, PhoneError, SwiftError) as e:
+    except (BuildError, CatalogError, CardError, CameraError, FilmError, LiveError, LutError, PhoneError, SwiftError) as e:
         print(_plain(f"没有完成：{e}"), file=sys.stderr)
         return 1
     except ModuleNotFoundError as e:                        # Pillow 用到时才载入

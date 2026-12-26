@@ -3,6 +3,7 @@
 #include "catalog.h"
 #include "diag.h"
 #include "features.h"
+#include "focuslog.h"
 #include "stock.h"
 
 /* 原厂录像时的连续对焦靠“微动”：镜头每帧前后各挪一点，比较哪边更清楚，再把中心往那边移一小步。画面还只是有点糊时
@@ -104,11 +105,13 @@ typedef struct {
     int32_t sharp2, first;              /* 同上：再晚一拍的，和框的时刻对得上；起步时 */
     int32_t mix, mix0, mix1;            /* 两种滤镜的比值，Q20：现在，平常，这一段里最清楚时 */
     int32_t depth;                      /* 一个焦深 */
-    int32_t moved, added;               /* 这一段加了多少；上次记录以来加了多少 */
+    int32_t moved;                      /* 这一段加了多少 */
     int32_t gave[4], shown[3];          /* 这一帧、前几帧：各加了多少；镜头报的位置 */
     int32_t left[2];                    /* 原厂记着的头两个位置，上次我们改完是多少 */
 } Follow;
 static Follow g_follow;
+_Static_assert(sizeof(Follow) == FOCUS_STATE, "记录里给它留的地方");
+static uint16_t g_sharp[2];                 /* 这一帧的清晰度。是中断里写的，两次读到的可能不一样，所以每帧只读一次 */
 
 static int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
 static int32_t clamp(int32_t v, int32_t low, int32_t high) { return min32(max32(v, low), high); }
@@ -136,7 +139,7 @@ static int32_t gain(int32_t now, int32_t before) { return (now - before) / max32
 
 /* 原厂上一帧估出来的：差几格，0 是没有答案；镜头该在哪里。只看微动时的：锁定时它也估，可是镜头不动，前后两格糊得一样，
  * 只会说正好。 */
-static int32_t estimate(uint32_t state, int32_t *goal) {
+int32_t focus_estimate(uint32_t state, int32_t *goal) {
     const volatile uint8_t *zone = stock_af_zones + ZONE * (uint32_t)min32(stock_af_zone, ZONES - 1);
     *goal = *(const volatile int32_t *)(zone + GOAL);
     return state == WOBBLING ? *(const volatile uint16_t *)(zone + WHERE) : 0;
@@ -180,7 +183,7 @@ static void watch(uint32_t dt, uint32_t state) {
 /* 核对它，再看它说往哪边走。at 是镜头现在的位置，从无穷远（far）算起。 */
 static void measure(uint32_t dt, int32_t far, int32_t at, uint32_t state) {
     Follow *f = &g_follow;
-    int32_t goal, answer = estimate(state, &goal), off = answer - NONE_OFF;
+    int32_t goal, answer = focus_estimate(state, &goal), off = answer - NONE_OFF;
     goal = clamp(goal - far, 0, UINT16_MAX) * 256;
     if (answer && f->clear) check(dt, off, goal, at * 256);
     f->told = answer && f->scatter <= SCATTER && abs32(f->off0) <= BIAS;
@@ -415,9 +418,20 @@ static uint32_t face_size(void) {
     return stock_af_area == FACES && stock_face_seen ? (uint32_t)min32(stock_face_box[2], 511) : 0u;
 }
 
+/* 镜头的几个数，每帧读一次，次序见 diag.def。只在连续对焦时读：没有镜头时，原厂的这几个函数会去查还没有填好的表。 */
+enum { L_FOCAL, L_FAR, L_NEAR, L_DEPTH, L_STEP };
+static void read_lens(void) {
+    uint32_t *lens = diag.focus_lens;
+    lens[L_FOCAL] = stock_lens_focal();
+    lens[L_FAR] = (uint32_t)stock_lens_range(INFINITY_AT), lens[L_NEAR] = (uint32_t)stock_lens_range(NEAREST_AT);
+    lens[L_DEPTH] = (uint32_t)max32((int32_t)stock_af_depth(), 1);
+    lens[L_STEP] = stock_lens_step();
+}
+
 static void frame(uint32_t dt) {
     Follow *f = &g_follow;
-    int32_t far = stock_lens_range(INFINITY_AT), near = stock_lens_range(NEAREST_AT);
+    const int32_t *lens = (const int32_t *)diag.focus_lens;
+    int32_t far = lens[L_FAR], near = lens[L_NEAR];
     int32_t shown = clamp(stock_lens_at - far, 0, UINT16_MAX), at = clamp(shown + f->flight, 0, UINT16_MAX);
     f->at = at;
     f->flight = 0;
@@ -426,16 +440,14 @@ static void frame(uint32_t dt) {
     for (uint32_t k = COUNT(f->shown) - 1u; k; k--) f->shown[k] = f->shown[k - 1u];
     f->gave[0] = 0;
     f->shown[0] = stock_lens_at;
-    uint32_t a = stock_af_sharp[0] & 0xFFFFu, b = stock_af_sharp[1] & 0xFFFFu, state = stock_af_state;
-    int32_t focal = (int32_t)stock_lens_focal();
+    uint32_t a = g_sharp[0], b = g_sharp[1], state = stock_af_state;
+    int32_t focal = lens[L_FOCAL];
     bool usable = 0 < far && far < near && near <= UINT16_MAX;     /* 有的镜头不报行程，那里是很大的数 */
     bool movie = stock_recording || stock_imaging[MOVIE];          /* 拍照档位里也会连续对焦，那时不管；按下录像键就算录像 */
     bool ours = usable && movie && stock_af_continuous() == 1u;
     bool zoomed = abs32(focal - f->focal) > max32(f->focal / 50, 1);   /* 变焦也会让框变大变小。差 2% 以内是报的数自己在跳，不算 */
     uint32_t box = ours ? face_size() : 0u;
-    f->depth = max32((int32_t)stock_af_depth(), 1);
-    uint32_t *lens = diag.focus_lens;
-    lens[0] = (uint32_t)focal, lens[1] = (uint32_t)far, lens[2] = (uint32_t)near, lens[3] = (uint32_t)f->depth, lens[4] = stock_lens_step();
+    f->depth = lens[L_DEPTH];
     measure(dt, far, at, state);
     f->clear = false;
     if (!box || state == LOOKING || state == SWEEPING) f->todo = 0; /* 原厂自己在大范围地找，这时不插手 */
@@ -456,28 +468,28 @@ static void frame(uint32_t dt) {
     f->todo = clamp(f->todo, -at * 256, max32(near - far - at, 0) * 256);
 }
 
-/* 录像时每帧记四个字，留着最后 192 帧。真的人脸框抖得多厉害、画面糊了清晰度掉多少、估距准不准，只有相机上才看得到。 */
-static void note(uint32_t dt) {
-    Follow *f = &g_follow;
-    uint32_t *log = diag.focus_log + diag.focus_frames[0]++ % (COUNT(diag.focus_log) / 4u) * 4u;
-    int32_t goal, answer = estimate(stock_af_state, &goal);    /* 信不过的也记：要看的正是它准不准 */
-    log[0] = face_size() | (stock_af_state & 7u) << 9 | (uint32_t)f->known << 12 | (uint32_t)f->on << 13 | (uint32_t)f->told << 14 | (uint32_t)min32((int32_t)dt, 255) << 16
-           | (uint32_t)stock_af_zone << 24;
-    log[1] = (stock_lens_at & 0xFFFF) | (uint32_t)f->added << 16;
-    log[2] = (stock_af_sharp[0] & 0xFFFFu) | stock_af_sharp[1] << 16;
-    log[3] = answer ? ((uint32_t)goal & 0xFFFFu) | (uint32_t)answer << 16 : 0u;
-    f->added = 0;
-}
+/* 只开了“对焦记录”时，三个钩子也都在：只记，原厂怎样就怎样。 */
+static bool follows(void) { return feature_value(S_FOCUS_FACE) != 0u; }
+
+const uint32_t *focus_state(void) { return (const uint32_t *)(const void *)&g_follow; }
+
+uint32_t focus_judged(void) { return follows() ? (uint32_t)g_follow.known | (uint32_t)g_follow.on << 1 | (uint32_t)g_follow.told << 2 : 0u; }
 
 uint32_t focus_frame(void) {
-    uint32_t answer = stock_af_brightness(), now = clock_ms(), boot = boot_number(), dt = now - g_follow.when;
+    static uint32_t looked;
+    uint32_t answer = stock_af_brightness(), now = clock_ms();
+    if (now - looked < SAME_FRAME) return answer;   /* 同一帧里原厂可能问两次，只看头一次 */
+    looked = now;
+    g_sharp[0] = (uint16_t)stock_af_sharp[0], g_sharp[1] = (uint16_t)stock_af_sharp[1];
+    read_lens();
+    focuslog_look(now, g_sharp);
+    if (!follows()) return answer;
+    uint32_t boot = boot_number(), dt = now - g_follow.when;
     if (boot != g_follow.boot || dt > TOO_LONG) {   /* 头一次、关机重开、停了很久：以前看到的都不算数 */
         g_follow = (Follow){ .when = now, .boot = boot, .scatter = UNPROVEN };
-    } else if (dt >= SAME_FRAME) {                  /* 同一帧里原厂可能问两次 */
+    } else {
         g_follow.when = now;
         frame(dt);
-        if (stock_recording) note(dt);
-        else g_follow.added = 0;
     }
     return answer;
 }
@@ -491,9 +503,12 @@ static int32_t pending(void) { return fresh() ? g_follow.todo : 0; }
 /* 原厂只看清晰度变没变：糊透以后不再变了，就一直锁着；灵敏度设得低时，变了也要等很久。 */
 uint32_t focus_locked(void) {
     uint32_t next = stock_af_locked();
-    if (next != LOCKED || !g_follow.wobbles) return next;
+    if (next != LOCKED) return next;
+    focuslog_lock(false);
+    if (!follows() || !g_follow.wobbles) return next;
     if (abs32(pending()) <= g_follow.depth * 256 && !(fresh() && g_follow.suspect)) return next;
     g_follow.wobbles = false;
+    focuslog_lock(true);
     return 0u;
 }
 
@@ -526,6 +541,10 @@ static void move_peaks(int32_t add) {
  * 镜头报的数，我们加上以后也要守；也不把它往行程的两头外面送。 */
 static __attribute__((used)) int32_t focus_middle(int32_t half) {
     Follow *f = &g_follow;
+    if (!follows()) {
+        focuslog_wobble(half, 0);
+        return half;
+    }
     int32_t wobble = stock_af_wobble, room = min32((int32_t)(stock_lens_step() & 0xFFFFu), INT16_MAX) - wobble;
     int32_t most = ONCE * f->depth, add = clamp((pending() + 128) >> 8, -most, most);
     int32_t up = min32(room, f->span - f->at - wobble), down = min32(room, f->at - wobble);
@@ -536,8 +555,8 @@ static __attribute__((used)) int32_t focus_middle(int32_t half) {
     if (fresh()) move_peaks(add);
     f->gave[0] += add;
     f->moved += add;
-    f->added += add;
     diag.focus_moved[0] += (uint32_t)abs32(add);
+    focuslog_wobble(half, add);
     return half + add;
 }
 

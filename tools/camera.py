@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import json
 import re
 import struct
 import time
@@ -106,6 +105,35 @@ class Link:
         return data[at - first:at - first + size]
 
 
+class Memory:
+    """读过的内存都留一份：同一处不读第二遍；也能存成文件，以后不接相机再解。"""
+    MAGIC = b"S5MEMORY"
+
+    def __init__(self, link=None):
+        self.link, self.blocks = link, {}
+
+    def read(self, at: int, size: int) -> bytes:
+        first = at - at % BLOCK
+        for a in range(first, at + size, BLOCK):
+            if a not in self.blocks:
+                if not self.link:
+                    raise CameraError(f"存下来的内存里没有 {a:#x} 这一处")
+                self.blocks[a] = self.link.read(a, BLOCK)
+        return b"".join(self.blocks[a] for a in range(first, at + size, BLOCK))[at - first:at - first + size]
+
+    def save(self, path: Path) -> None:
+        path.write_bytes(self.MAGIC + b"".join(struct.pack("<I", a) + data for a, data in sorted(self.blocks.items())))
+
+    @classmethod
+    def load(cls, path: Path) -> "Memory":
+        data, one = path.read_bytes(), 4 + BLOCK
+        if data[:8] != cls.MAGIC or (len(data) - 8) % one:
+            raise CameraError(f"{path.name} 不是存下来的内存，或者不完整")
+        m = cls()
+        m.blocks = {struct.unpack_from("<I", data, k)[0]: data[k + 4:k + one] for k in range(8, len(data), one)}
+        return m
+
+
 # ---- 解读 --------------------------------------------------------------------
 
 def diag_fields() -> list[tuple[str, int, int, str]]:
@@ -148,26 +176,18 @@ def view(read) -> str:
     return text + f"；裁切 {crop[0]}×{crop[1]}，送去处理 {source[0]}×{source[1]}"
 
 
-FOCUS_COLUMNS = ("间隔毫秒", "人脸框", "对焦状态", "认识", "在跟", "镜头位置", "我们加的", "清晰度一", "清晰度二", "估距差几格", "估距说该在", "信估距", "第几区")
+def readable(read) -> bool:
+    """相机上跑着的是本项目的程序，诊断区也和这份源码一样大，解得开。"""
+    fields, (loaded, _, error) = diag_fields(), read(layout.LOADER_TABLE + 8, 3)
+    head, bytes_ = struct.unpack("<II", read(layout.DIAG_AT, 8))
+    return bool(loaded) and error < 0x81 and head == MAGIC and bytes_ == fields[-1][1] + 4 * fields[-1][2]       # 0x81 起是主程序没有读好
 
 
-def focus_frames(read) -> list[tuple]:
-    """录像时逐帧记下的对焦，从早到晚，每帧一行，各列见 FOCUS_COLUMNS。只有打开“人脸追焦”时才有。
-
-    “估距”是相机自己估的，只有微动时才有：正数是该往远处走，负数往近处，没有答案时空着。人站着不动、画面清楚时，它该在 0 附近；
-    “信估距”是我们核对以后信不信它；“第几区”是它看的那一块画面，人没动它却老在换，估距就会跟着跳。"""
-    fields = diag_fields()
-    if struct.unpack("<II", read(layout.DIAG_AT, 8)) != (MAGIC, fields[-1][1] + 4 * fields[-1][2]):
-        raise CameraError("相机上运行的不是这一版程序，没有逐帧对焦可存")
-    at = {name: (offset, n) for name, offset, n, _ in fields}
-    (log, size), (counter, _) = at["focus_log"], at["focus_frames"]
-    count, = struct.unpack("<I", read(layout.DIAG_AT + counter, 4))
-    words, rows, out = struct.unpack(f"<{size}I", read(layout.DIAG_AT + log, 4 * size)), size // 4, []
-    for k in range(max(0, count - rows), count):
-        a, b, c, d = words[4 * (k % rows):4 * (k % rows) + 4]
-        out.append((a >> 16 & 255, a & 511, a >> 9 & 7, a >> 12 & 1, a >> 13 & 1, b & 0xFFFF, (b >> 16 ^ 0x8000) - 0x8000, c & 0xFFFF, c >> 16,
-                    *((round((d >> 16) / 1024 - 8, 2), d & 0xFFFF) if d else ("", "")), a >> 14 & 1, a >> 24))
-    return out
+def other_version(read) -> str | None:
+    """相机上的程序和电脑上的源码不是同一版：说清楚是哪两版。拿现在的源码去算，不看上次编出来的是什么：源码更新过、还没有重新编的时候，格式也可能已经变了。"""
+    from .build import build_id
+    there, here = read(layout.DIAG_AT + 8, 24).split(b"\0")[0].decode("ascii", "replace"), build_id()
+    return None if there == here else f"相机上的程序是 {there}，电脑上的源码编出来是 {here}"
 
 
 def report(read) -> str:
@@ -193,15 +213,15 @@ def report(read) -> str:
     if head != MAGIC:
         return "\n".join(lines + ["诊断区里没有内容：相机上运行的不是本项目的程序"])
     build = build.split(b"\0")[0].decode()
-    try:
-        local = json.loads((ROOT / "build/build.json").read_text(encoding="utf-8"))["build"]
-    except OSError:
-        local = "（还没有构建）"
-    lines.append(f"程序：{build}" + ("，与本地构建一致" if build == local else f"，本地构建是 {local}，下面的解读可能对不上"))
+    other = other_version(read)
+    lines.append(f"程序：{build}，" + (f"{other}：不是同一版，下面的解读可能对不上" if other else "和电脑上的源码是同一版"))
     if bytes_ != size:
         return "\n".join(lines + [f"诊断区大小不同（相机 {bytes_}，本地 {size}），请切换到对应的源码版本再读"])
 
-    lines.append(view(read))
+    try:
+        lines.append(view(read))
+    except CameraError as e:                                                    # 存下来的内存里可能没有
+        lines.append(f"取景：{e}")
     keep = read(layout.KEEP_AT, 9 + len(catalog.SETTINGS))                      # firmware/core/settings.h 的 Keep
     _, _, unsaved, failed, later = struct.unpack_from("<I4B", keep)
     failed = {1: "程序所在的卡写不进", 2: "程序所在的卡上的 S5X.TXT 在电脑上改过，等用户选留哪一份", 4: "另一张卡上也有程序，设置却没有写进"}.get(failed)
@@ -212,11 +232,14 @@ def report(read) -> str:
         v = keep[8 + i]
         lines.append(f"  {s.label}：{s.values[v] if v < len(s.values) else f'取值 {v} 超出范围'}")
 
+    from . import focuslog
     value = {name: struct.unpack_from(f"<{n}I", data, at) for name, at, n, _ in fields}
     names = lambda bits: "、".join(g.name for i, g in enumerate(catalog.GROUPS) if (bits[0] | bits[1] << 32) >> i & 1) or "无"
     lines += ["", "诊断"]
     for name, _, n, note in fields:
         v = value[name]
+        if note.startswith("对焦记录："):            # 逐帧的，后面按段说
+            continue
         if name.startswith("groups_"):
             text = names(v)
         elif name == "latency":
@@ -236,11 +259,6 @@ def report(read) -> str:
             text = "".join(rows) or "无"
         elif name == "focus_lens":
             text = f"{v[0] / 10:g} 毫米，{v[1]:,} 到 {v[2]:,}，{v[3]}，{'没有报' if v[4] == 0xFFFF else v[4]}" if v[0] else "还没有"
-        elif name == "focus_log":
-            rows = focus_frames(read)
-            boxes = [r[1] for r in rows if r[1]]
-            text = (f"有人脸框的 {len(boxes)} 帧" + (f"（{min(boxes)} 到 {max(boxes)}）" if boxes else "") + f"，在跟的 {sum(r[4] for r in rows)} 帧，有估距的 {sum(r[9] != '' for r in rows)} 帧。"
-                    "逐帧另存：./s5 cam 对焦.csv") if rows else "无"
         elif name == "cores":
             text = "；".join(f"{task} " + ("、".join(str(k) for k in range(4) if seen >> k & 1) or "还没有") for task, seen in zip(("界面", "绘制", "拍摄"), v))
         elif name in ("vg_error", "refused_at", "refused_word"):
@@ -248,4 +266,4 @@ def report(read) -> str:
         else:
             text = " ".join(f"{x:,}" for x in v)
         lines.append(f"  {note}：{text}")
-    return "\n".join(lines)
+    return "\n".join([*lines, "", *focuslog.summary(focuslog.read(read))])

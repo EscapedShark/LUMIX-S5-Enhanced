@@ -1,0 +1,90 @@
+/* 对焦记录的格式。固件和 tools/focuslog.py 共用这份清单。
+ *
+ * 每帧 240 位，从低位往高位排，哪一项都不跨 32 位的边界。U(名称, 位数, 说明) 是正数，S(名称, 位数, 说明) 有正有负。
+ * 对焦看这一帧的时候，和这一帧的对焦做完以后，有几样会不一样。标着“看时”的是它看的时候。
+ *
+ * 有的镜头不微动，一步一步地走。这一帧没有下微动的命令时（wobbled 是 0），标着“或者”的几格改记它怎么走。 */
+#ifdef U
+U(dt, 8, "离上一帧几毫秒。255 是 255 以上，准数在 focus_change 里")
+U(ran, 1, "连续对焦看过这一帧。半按快门、锁住焦点、手动对焦时没有")
+U(state, 3, "看时：对焦状态，见 af_state")
+U(ours, 1, "看时：原厂说正在连续对焦")
+U(known, 1, "追焦有一张认识的脸。连续对焦没有看这一帧的话，这三项都是 0：追焦也没有在看")
+U(on, 1, "追焦在跟")
+U(told, 1, "追焦信得过估距")
+U(asked, 1, "锁定着，原厂说接着锁")
+U(freed, 1, "同上，追焦放开了")
+U(zone, 7, "看时：第几个区域，见 af_zone")
+U(area, 7, "看时：对焦区域 af_area，低 4 位和最高 3 位")
+
+U(lens, 16, "镜头在哪里")
+U(goal, 16, "看时：估距说镜头该在哪里，off 是 0 时没有意义")
+
+U(sharp, 16, "看时：第 0 区的清晰度，两种滤镜")
+U(fine, 16, "")
+
+U(off, 15, "看时：估距说差几格，Q10，8 是正好，0 是没有答案。锁定时不记，那时镜头不动，它只会说正好")
+U(box, 9, "人脸框的大小")
+U(seen, 1, "有人脸框")
+U(kind, 2, "人脸框里是什么：0 脸，1 人头折算的，3 没有")
+U(subject, 2, "主角：0 没有，1 跟着，2、3 丢了，框是旧的")
+U(face, 1, "这一帧认出了主角的脸")
+U(zooming, 1, "原厂当作正在变焦")
+U(network, 1, "认人头和身体的网络，这一帧有新的结果")
+
+S(added, 12, "追焦让微动的中心多走了多少")
+S(half, 11, "原厂让它走多少。或者：最近一次“走一步”走了几格，见 af_pace")
+U(wobble, 9, "微动的幅度。或者：低 4 位是看时走到第几步，见 af_step；中间 4 位是最近一条命令，见 af_command；最高位是这一帧下了命令")
+
+U(there_sharp, 10, "看时：选中那一区的清晰度。高 4 位是指数，低 6 位是数")
+U(there_fine, 10, "")
+S(depth, 4, "一个焦深，比 focus_change 里最近记的多几格")
+U(body_h, 8, "主角的身体框，没有是 0")
+
+U(body_w, 9, "")
+U(head_w, 9, "主角的人头框，没有折算过，没有是 0")
+U(head_h, 8, "")
+U(person, 3, "主角是第几个人，7 是没有")
+U(wobbled, 1, "这一帧下了微动的命令")
+U(near, 1, "同上，往近处。或者：看时，来了一格新的画面，见 af_fresh")
+U(narrow, 1, "同上，这一次没有照幅度走。或者：看时，上一格画面能用，见 af_usable")
+
+U(x, 9, "三个框的中间轮流记，看总共的第几帧，除以 3 余几：0 人脸框，1 身体框，2 人头框")
+U(y, 7, "只有一半细")
+#undef U
+#undef S
+#endif
+
+/* 每段录像一份。C(类型, 名称, 个数, 说明)。说的是什么规格、什么镜头的，录了一秒再记一遍：在拍照档按下录像键，头几帧还是拍照的设置。 */
+#ifdef C
+C(uint32_t, first, 1, "第一帧是总共的第几帧")
+C(uint32_t, frames, 1, "停的时候一共几帧，0 是没有看到它停")
+C(uint32_t, start, 1, "第一帧的时刻，毫秒，从那次开机算起")
+C(uint32_t, stop, 1, "停的时刻")
+C(uint8_t, boot, 1, "第几次开机")
+C(uint8_t, follows, 1, "人脸追焦开着")
+C(uint8_t, speed, 1, "录像的对焦速度，5 是正中")
+C(uint8_t, sensitivity, 1, "录像的对焦灵敏度，3 是正中")
+C(uint8_t, rate, 1, "成像设置：帧率、尺寸、图像区域、是不是录像档位，见 imaging")
+C(uint8_t, size, 1, "")
+C(uint8_t, region, 1, "")
+C(uint8_t, dial, 1, "")
+C(uint8_t, areas, 1, "对焦区域的选法，8 和 0x19 是认人")
+C(uint8_t, mode, 1, "对焦方式，5 是连续对焦")
+C(uint8_t, unit, 1, "lens_unit")
+C(uint8_t, lens_kind, 1, "")
+C(uint8_t, slot, 3, "卡槽：开始时、开始以后头一次变、最后")
+C(uint8_t, jumps, 1, "一直在来回跳、后来没有逐次记的：第几位是 focus_lens 的第几项")
+C(uint16_t, quality, 1, "录像规格的编号")
+C(uint16_t, estimates, 1, "lens_estimates")
+C(uint16_t, aperture, 4, "光圈：原厂要的，对焦那边抄走的，这一段里最小的、最大的")
+C(uint16_t, widest, 2, "镜头最大的光圈：aperture_open、aperture_marked。焦深是照它给的，收了光圈要另外折算")
+C(uint16_t, focal, 3, "焦距的三处：focal、focal_again、af_focal")
+C(uint16_t, protocol, 1, "lens_protocol")
+C(uint16_t, exposure, 1, "af_exposure")
+C(uint16_t, names, 1, "文件号在开始以后变过几次")
+C(uint32_t, focal_times, 1, "af_focal_times")
+C(uint32_t, lens, 5, "第一帧时的 focus_lens。没有在连续对焦的话，是以前最后一次读到的")
+C(uint32_t, name, 3, "文件号，和 slot 一样三个：文件夹的号 << 16 | 文件名的后四位")
+#undef C
+#endif

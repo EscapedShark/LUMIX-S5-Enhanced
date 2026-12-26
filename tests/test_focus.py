@@ -1,9 +1,7 @@
 """人脸追焦：每帧都运行真实的原厂对焦过程，台架见 focus.py。镜头、画面和人脸识别的样子是假设的，所以这里检查的是
 “该管的时候管得对，不该管的时候和原厂逐帧一样”，不是实机上的效果。"""
 import struct
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from unicorn.arm_const import UC_ARM_REG_R0
@@ -12,8 +10,6 @@ from tests.camera import VAR, info
 from tests.focus import (ANSWERS, AWAY, DEPTH_STEP, DEPTH_WHO, FAR, FOCAL, INFINITY, LENS_STEP, LOCKED, NEAR, NEAREST, ON_FRAME, SCENES, TOWARD, USABLE, Desk, Shot,
                          both, estimate, film, path, swaying)
 from tests.helpers import camera
-from tools import camera as usb
-from tools import cli
 
 ON = {"focus.face": 1}
 STATE, HAS_RANGE, MOVIE_DIAL, IS_CONTINUOUS = VAR["af_state"], 0x08AA9558, VAR["imaging"] + 0xA6, 0x065FAA14
@@ -435,7 +431,7 @@ class Rules(unittest.TestCase):
                 d.now["face"] = 0           # 框的位置和大小还是上一次的
             else:
                 d.c.w16(VAR["af_area"], 0x2001)
-            self.assertEqual((d.feed(41).todo, d.row("人脸框")), (0, 0), why)
+            self.assertEqual((d.feed(41).todo, d.row("对焦区域") == "0x2004" and d.row("有人脸框") == 1), (0, False), why)
             self.assertEqual(d.feed(500).row("认识"), 0, why)
 
     def test_a_jump_is_another_face(self):
@@ -668,11 +664,11 @@ class Hooks(unittest.TestCase):
         self.assertGreater(len(owed), 15, "没有真的用上")
 
     def test_the_zone_the_stock_is_looking_at(self):
-        """估距有 74 份，用原厂正在看的那一份。读到离谱的号，就用最后一份，不读到外面去。"""
+        """估距有 74 份，用原厂正在看的那一份。读到离谱的号，就用最后一份，不读到外面去。记录里的号最多 127。"""
         d = Desk().feed(2000)
-        for zone, last in ((5, 5), (73, 73), (200, 73)):
+        for zone, last, noted in ((5, 5, 5), (73, 73, 73), (200, 73, 127)):
             d.feed(41, zone=zone, near=2)
-            self.assertEqual((d.row("第几区"), d.row("估距差几格")), (zone, -2))
+            self.assertEqual((d.row("第几区"), d.row("估距差几格")), (noted, -2))
             d.c.write(VAR["af_zones"] + 584 * last + 0x214, bytes(2))
 
     def test_the_remembered_peaks_move_along(self):
@@ -764,66 +760,14 @@ class Hooks(unittest.TestCase):
     def test_the_same_frame_counts_once(self):
         """同一帧里，原厂可能问两次。"""
         d = self.waiting()
-        frames, before = d.count("frames"), d.todo
+        following = lambda: d.c.read(info()["symbols"]["g_follow"], info()["sizes"]["g_follow"])
+        before = following()
         d.c.tick(1)
         self.assertEqual(d.c.call_site(ON_FRAME), 1)
-        self.assertEqual((d.count("frames"), d.todo), (frames, before))
-
-
-class Log(unittest.TestCase):
-    def test_frames_are_recorded_while_filming(self):
-        s = Shot(ON, TOWARD).run(9)
-        rows = usb.focus_frames(s.c.read)
-        self.assertEqual(len(rows), 192)
-        self.assertEqual({r[0] for r in rows}, {41, 42})
-        self.assertEqual([r[1] for r in rows][-1], s.seen)
-        before = s.c.r8(STATE)
-        s.frame()
-        rows = usb.focus_frames(s.c.read)
-        self.assertEqual(rows[-1][2], before, "记的是这一帧开始时的状态")
-        self.assertTrue(any(r[4] for r in rows))
-        self.assertTrue(all(FAR <= r[5] <= NEAR for r in rows))
-        self.assertEqual(rows[-1][7:9], tuple(s.c.r32(VAR["af_sharp"] + 4 * i) for i in range(2)))
-        self.assertEqual(rows[-1][12], s.c.r8(VAR["af_zone"]))
-        moved = sum(abs(r[6]) for r in usb.focus_frames(Shot(ON, TOWARD, seed=2).run(7.9).c.read))
-        self.assertGreater(moved, 400)
-        text = usb.report(s.c.read)
-        self.assertIn("人脸追焦起步次数：1", text)
-        self.assertIn(f"镜头：焦距、无穷远和最近的位置、一个焦深、一帧最多走多远：50 毫米，{INFINITY:,} 到 {NEAREST:,}，", text)
-        self.assertIn("有人脸框的 192 帧", text)
-
-    def test_the_estimate_is_recorded_even_when_it_is_not_believed(self):
-        """信不过的估距也要记：它准不准，要靠这份记录在相机上看。人站着不动、画面清楚时，应当在 0 附近。"""
-        for wrong, believed in ((0, True), (3, False), (-3, False)):
-            with self.subTest(wrong):
-                rows = usb.focus_frames(Shot(ON, STILL, depth=lambda r, off: estimate(r, off) - wrong).run(3).c.read)
-                said = [r for r in rows if r[9] != ""]
-                self.assertGreater(len(said), 10)
-                self.assertAlmostEqual(sum(r[9] for r in said[:4]) / 4, wrong, delta=0.8)        # 后面的，原厂已经照它的走了
-                self.assertTrue(all(r[2] == 2 and FAR <= r[10] <= NEAR for r in said))
-                self.assertEqual(said[-1][11], believed)
-
-    def test_nothing_is_recorded_otherwise(self):
-        c = Shot(ON, TOWARD, recording=False).run(4).c
-        self.assertEqual((usb.focus_frames(c.read), c.diag("focus_frames")), ([], 0))
-        self.assertGreater(c.diag("focus_moved"), 0, "没有在录也照样跟")
-        d = Desk().feed(2000).start(**NEARER)
-        d.c.w8(VAR["recording"], 0)
-        self.assertGreater(d.wobble(), 0)
-        d.feed(41).c.w8(VAR["recording"], 1)
-        self.assertEqual(d.feed(41).row("我们加的"), 0, "开录以前加的，不记在第一帧上")
-        c = Shot({}, TOWARD).run(4).c
-        self.assertEqual(usb.focus_frames(c.read), [])
-        self.assertIn("最后 192 帧的对焦：无", usb.report(c.read))
-
-    def test_frames_can_be_saved_for_a_spreadsheet(self):
-        c = Shot(ON, TOWARD).run(3).c
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(usb, "Link") as link, mock.patch("builtins.print"):
-            link.return_value.__enter__.return_value.read = c.read
-            self.assertEqual(cli.cmd_cam([f"{d}/a.csv"]), 0)
-            lines = (Path(d) / "a.csv").read_text(encoding="utf-8-sig").splitlines()
-        self.assertEqual((lines[0], len(lines)), (",".join(usb.FOCUS_COLUMNS), 1 + 71))
-        self.assertEqual(lines[-1], ",".join(map(str, usb.focus_frames(c.read)[-1])))
+        self.assertEqual(following(), before)
+        d.c.tick(4)
+        d.c.call_site(ON_FRAME)
+        self.assertNotEqual(following(), before)
 
 
 if __name__ == "__main__":
