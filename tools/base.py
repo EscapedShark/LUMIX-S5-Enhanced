@@ -47,7 +47,7 @@ LABELS = ((0x880208, "在线使用手册", "控制中心\0\0"), (0x938072, "線�
 
 def _compile(name: str, at: int, tmp: Path) -> toolchain.Linked:
     obj = tmp / (name + ".o")
-    toolchain.run(toolchain.LLVM / "clang", *FLAGS, "-I", ROOT / "base/loader", "-c", ROOT / f"base/loader/{name}.c", "-o", obj)
+    toolchain.run(toolchain.tool("clang"), *FLAGS, "-I", ROOT / "base/loader", "-c", ROOT / f"base/loader/{name}.c", "-o", obj)
     out = toolchain.link(obj.read_bytes(), at)
     assert out.bss == 0
     return out

@@ -17,9 +17,10 @@ import struct
 import zlib
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import product
 from pathlib import Path
 
-from . import font, layout, stock
+from . import font, layout
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILTIN = ROOT / "luts"                         # 内置 LUT 的 .cube
@@ -44,11 +45,22 @@ class LutError(RuntimeError):
 
 @lru_cache(maxsize=1)
 def nodes() -> tuple:
-    """硬件存放次序里，每个位置对应哪个点 (Y, Cb, Cr)，各为 0..8。"""
-    out = [stock.u16(ORDER_AT + 250 * bank + 2 * i) for bank, count in enumerate(BANKS) for i in range(count)]
-    if sorted(out) != list(range(NODES)):
-        raise LutError("原厂镜像里的点位次序表不对")
-    return tuple((n // 81, n // 9 % 9, n % 9) for n in out)
+    """硬件存放次序里，每个位置对应哪个点 (Y, Cb, Cr)，各为 0..8。
+
+    按三个数的奇偶分成 8 组，这样插值用到的 8 个点总在不同的组里，一次就能都取出来。每组里先放三个数都不到 8 的，再放有 8 的：
+    先是只有一个的，次序是 Y、Cb、Cr，再是有两个的、三个的。测试拿它和原厂镜像里的次序表（ORDER_AT）比过，一个不差。"""
+    def place(p):
+        edge = [v == SIDE - 1 for v in p]
+        return [v % 2 for v in p], sum(edge), [not e for e in edge], p
+    return tuple(sorted(product(range(SIDE), repeat=3), key=place))
+
+
+def _add(numbers) -> float:
+    """从左到右一个一个加。不用 sum()：Python 3.12 起它换了加法，最后一位不一样，同一个 LUT 换算出来会差一格。"""
+    total = 0.0
+    for x in numbers:
+        total += x
+    return total
 
 
 # ---- .cube -----------------------------------------------------------------
@@ -184,7 +196,7 @@ def _scene(rnd, spread) -> tuple:
     """V-Log 画面里的一个颜色：场景亮度跨越 10 档，spread 为饱和的程度。"""
     light = 2 ** (rnd.random() * 10 - 7.5)
     c = [max(0.0, light * (1 + _near(rnd, spread))) for _ in range(3)]
-    return tuple(min(1.0, vlog(sum(k * x for k, x in zip(row, c)))) for row in GAMUT)
+    return tuple(min(1.0, vlog(_add(k * x for k, x in zip(row, c)))) for row in GAMUT)
 
 
 def _picture(rnd) -> tuple:
@@ -201,7 +213,7 @@ def _common(rnd, for_vlog: bool, each: int) -> list:
             bright = 2 ** (rnd.random() * 5 - 3)
             c = [light(v / 255) * bright * (1 + _near(rnd, 0.06)) for v in color]
             if for_vlog:
-                out.append((tuple(min(1.0, vlog(sum(k * x for k, x in zip(row, c)))) for row in GAMUT), weight))
+                out.append((tuple(min(1.0, vlog(_add(k * x for k, x in zip(row, c)))) for row in GAMUT), weight))
             elif max(c) <= 1:
                 out.append((tuple(shown(x) for x in c), weight))
     return out
@@ -248,18 +260,18 @@ class Fitter:
         self.others = [tuple(r.items()) for r in rows]
         self.places = [(1.0, *(_place(c, n) / 256 for c in range(3))) for n in range(NODES)]
         self.inputs = [(1.0, *to_ycc(c, matrix)) for c, _, _ in self.colors]
-        self.inverse = _inverse4([[sum(w * v[i] * v[j] for (_, w, _), v in zip(self.colors, self.inputs)) for j in range(4)] for i in range(4)])
+        self.inverse = _inverse4([[_add(w * v[i] * v[j] for (_, w, _), v in zip(self.colors, self.inputs)) for j in range(4)] for i in range(4)])
 
     def split(self, look) -> tuple:
         """（线性部分在各个点上的值，剩下的部分投到各个点上），每个通道一份。"""
         moves = [[(b - a) * 256 for a, b in zip(v[1:], to_ycc(look(c), self.matrix))] for (c, _, _), v in zip(self.colors, self.inputs)]
         lines, wanted = [], [[0.0] * NODES for _ in range(3)]
         for c in range(3):
-            right = [sum(w * v[i] * d[c] for (_, w, _), v, d in zip(self.colors, self.inputs, moves)) for i in range(4)]
-            k = [sum(a * b for a, b in zip(row, right)) for row in self.inverse]
-            lines.append([sum(a * b for a, b in zip(k, p)) for p in self.places])
+            right = [_add(w * v[i] * d[c] for (_, w, _), v, d in zip(self.colors, self.inputs, moves)) for i in range(4)]
+            k = [_add(a * b for a, b in zip(row, right)) for row in self.inverse]
+            lines.append([_add(a * b for a, b in zip(k, p)) for p in self.places])
             for (_, weight, spots), v, d in zip(self.colors, self.inputs, moves):
-                rest = (d[c] - sum(a * b for a, b in zip(k, v))) * weight
+                rest = (d[c] - _add(a * b for a, b in zip(k, v))) * weight
                 for n, w in spots:
                     wanted[c][n] += w * rest
         return lines, wanted
@@ -271,7 +283,7 @@ class Fitter:
             v = [a - b for a, b in zip(start[c], line)] if start else [0.0] * NODES
             for _ in range(sweeps):
                 for n in range(NODES):
-                    x = (want[n] - sum(w * v[m] for m, w in self.others[n])) / self.own[n]
+                    x = (want[n] - _add(w * v[m] for m, w in self.others[n])) / self.own[n]
                     v[n] = allow(c, n, x + line[n]) - line[n] if allow else x
             out.append([a + b for a, b in zip(v, line)])
         return out
@@ -362,12 +374,12 @@ def _unpacked(words, kind) -> tuple:
 def errors(kind, words, matrix, look, colors) -> tuple:
     """每个颜色取三个通道里最大的误差，返回（均方根、95% 的颜色不超过多少），0..255 的刻度。"""
     e = sorted((max(abs(a - b) for a, b in zip(simulate(kind, words, matrix, c), look(c))) * 255, w) for c, w in colors)
-    total, so_far = sum(w for _, w in e), 0.0
+    total, so_far = _add(w for _, w in e), 0.0
     for most, w in e:
         so_far += w
         if so_far >= 0.95 * total:
             break
-    return math.sqrt(sum(w * x * x for x, w in e) / total), most
+    return math.sqrt(_add(w * x * x for x, w in e) / total), most
 
 
 def _table(cube: Cube, matrix, for_vlog: bool) -> Table:
@@ -521,7 +533,7 @@ def made_for(name: str, text: str) -> str:
     other = re.search(r"(?<![a-z])([scnfdl][-_ ]?log[-_ ]?[23]?|log[-_ ]?c[34]?|hlg|bmd ?film|redlog)(?![a-z])", words, re.I)
     if other:
         return other.group(1)
-    black, bright = (sum(parse(text).at((v,) * 3)) / 3 for v in (0.125, 0.6))
+    black, bright = (_add(parse(text).at((v,) * 3)) / 3 for v in (0.125, 0.6))
     return "V-Log" if black < 0.03 and bright > 0.75 else ""
 
 

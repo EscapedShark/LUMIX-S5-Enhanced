@@ -23,9 +23,9 @@ def build_id() -> str:
     """版本号加源码指纹。只算会影响程序内容的文件：改电脑端的工具，程序的版本号不变。"""
     crc = 0
     shaping = [ROOT / f"tools/{name}.py" for name in ("build", "font", "generate", "layout", "lut", "thumb", "toolchain")]
-    for p in sorted([*FW.rglob("*"), *(ROOT / "catalog").glob("*.py"), *shaping]):
+    for p in sorted([*FW.rglob("*"), *(ROOT / "catalog").glob("*.py"), *shaping], key=lambda p: p.relative_to(ROOT).parts):
         if p.is_file() and p.suffix in (".c", ".h", ".def", ".py", ".bin"):
-            crc = zlib.crc32(p.read_bytes(), zlib.crc32(str(p.relative_to(ROOT)).encode(), crc))
+            crc = zlib.crc32(p.read_bytes(), zlib.crc32(p.relative_to(ROOT).as_posix().encode(), crc))      # 在哪种电脑上算都一样
     return f"{VERSION}-{crc:08x}"
 
 

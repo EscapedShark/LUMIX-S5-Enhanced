@@ -126,6 +126,8 @@ Only the iPhone version exists. It needs an iPhone with a USB-C port (15 or late
 
 Applies to: Panasonic DC-S5 (MC801), official firmware V2.90, a Mac with Apple silicon. The `./s5` commands below run in Terminal on the Mac, in this repository folder; before the first use, set up the environment as described under [Development](#development). In the commands, replace `CARD` in `/Volumes/CARD` with your card's name as Finder shows it.
 
+Writing the card, adding your own LUTs and making a rescue card also work on Windows, with nothing to set up; see [writing the card on Windows](docs/windows.md) (in Chinese). Everything else still needs a Mac.
+
 ### Base already installed
 
 If the camera already has the base (or a LumiPrism base), use this path. The camera's own Setup menu tells you: if the Online Manual row has turned into ControlCenter, the base is there. The row is renamed only in English and Chinese, so if the camera uses another language, switch it to English before you look. If it cannot be switched, enter service mode as in step 2 of the first install and run `./s5 unlock`: it only checks, and its “底座” (base) line says whether the base is there.

@@ -17,7 +17,9 @@ from capstone import CS_ARCH_ARM, CS_MODE_THUMB, Cs
 from .thumb import encode_branch
 
 LLVM_VERSION = "22.1.8"
-LLVM = Path(os.environ.get("S5_LLVM", "/opt/homebrew/opt/llvm@22/bin"))
+WINDOWS = os.name == "nt"
+LLVM = Path(os.environ.get("S5_LLVM") or (Path(__file__).resolve().parent.parent / "build/llvm/bin" if WINDOWS else "/opt/homebrew/opt/llvm@22/bin"))
+GET_LLVM = "运行 .venv\\Scripts\\python -m tools.get_llvm" if WINDOWS else "brew install llvm@22"
 
 # 相机任务不保存浮点寄存器，所以禁止任何 VFP / NEON 指令。原厂是否允许非对齐访问没有证据，所以也不用。
 CPU = ["--target=armv7-none-eabi", "-mcpu=cortex-a7", "-mthumb", "-mno-movt", "-mfpu=none", "-mfloat-abi=soft",
@@ -31,17 +33,21 @@ class BuildError(RuntimeError):
     pass
 
 
+def tool(name: str) -> Path:
+    return LLVM / (f"{name}.exe" if WINDOWS else name)
+
+
 def run(*cmd) -> str:
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode or r.stderr.strip():
         raise BuildError(f"{Path(str(cmd[0])).name} 失败：\n{r.stderr.strip()}")
     return r.stdout
 
 
 def check_compiler() -> None:
-    clang = LLVM / "clang"
+    clang = tool("clang")
     if not clang.exists():
-        raise BuildError(f"找不到 {clang}。需要 LLVM {LLVM_VERSION}：brew install llvm@22。装在别处的话，用环境变量 S5_LLVM 指定它的 bin 目录。")
+        raise BuildError(f"找不到 {clang}。需要 LLVM {LLVM_VERSION}：{GET_LLVM}。装在别处的话，用环境变量 S5_LLVM 指定它的 bin 目录。")
     if f"version {LLVM_VERSION}" not in run(clang, "--version"):
         raise BuildError(f"编译器版本必须是 {LLVM_VERSION}：别的版本编出来的程序，和核对过的不一样。装好以后，用环境变量 S5_LLVM 指定它的 bin 目录。")
 
@@ -54,7 +60,7 @@ def compile_bitcode(sources: list[tuple[Path, str]], includes: list[Path], out: 
     def one(item):
         src, opt = item
         bc = out / (src.stem + ".bc")
-        run(LLVM / "clang", *CPU, *LANG, opt, *inc, *(f"-D{d}" for d in defines), "-emit-llvm", "-c", src, "-o", bc)
+        run(tool("clang"), *CPU, *LANG, opt, *inc, *(f"-D{d}" for d in defines), "-emit-llvm", "-c", src, "-o", bc)
         return bc
 
     names = [s.stem for s, _ in sources]
@@ -67,9 +73,9 @@ def compile_bitcode(sources: list[tuple[Path, str]], includes: list[Path], out: 
 def whole_program(bitcode: list[Path], keep: list[str], out: Path) -> bytes:
     """合并、把其余符号转为内部、整体优化、生成一个目标文件。"""
     merged, small, obj = out / "all.bc", out / "opt.bc", out / "image.o"
-    run(LLVM / "llvm-link", "-o", merged, *bitcode)
-    run(LLVM / "opt", "-passes=internalize,default<O2>", f"-internalize-public-api-list={','.join(keep)}", "-o", small, merged)
-    run(LLVM / "clang", *CPU, "-O2", "-c", small, "-o", obj)
+    run(tool("llvm-link"), "-o", merged, *bitcode)
+    run(tool("opt"), "-passes=internalize,default<O2>", f"-internalize-public-api-list={','.join(keep)}", "-o", small, merged)
+    run(tool("clang"), *CPU, "-O2", "-c", small, "-o", obj)
     return obj.read_bytes()
 
 

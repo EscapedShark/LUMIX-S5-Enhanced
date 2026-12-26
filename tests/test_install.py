@@ -14,7 +14,7 @@ from unittest import mock
 from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_A15
 
-from tools import card, cli, install, rescue, service, stock
+from tools import card, cli, install, mac, rescue, service, stock
 
 
 def base_identity(variant=2, abi=4, version=0x010101, loader_size=0x870,
@@ -291,7 +291,7 @@ class CardInstall(unittest.TestCase):
                 "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 64_000_000_000,
                 "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
             }),
-            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
+            mock.patch.object(mac, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
             mock.patch.object(card, "BACKUP_ROOT", self.backup),
         ]
         for patched in self.patches:
@@ -436,7 +436,7 @@ class RescueCard(unittest.TestCase):
                 "VolumeName": "TEST", "FilesystemType": "exFAT", "TotalSize": 1,
                 "DeviceNode": "disk-test", "VolumeUUID": "uuid-test",
             }),
-            mock.patch.object(card, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
+            mock.patch.object(mac, "_disk", lambda *args: self.disk_calls.append(args) or mounted_at(self.volume)),
         ):
             patched.start()
             self.addCleanup(patched.stop)
