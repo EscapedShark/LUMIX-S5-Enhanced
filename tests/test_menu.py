@@ -7,9 +7,12 @@ from unittest import mock
 
 import catalog
 from catalog.model import T
-from tests.camera import (BACK, DOWN, FULL_PRESS, HALF_PRESS, INFO, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, SURFACE_H, SURFACE_W, VAR, PowerCut, info)
-from tests.helpers import NO_SETTINGS, PAGES, boxes, camera, choose, drawn, flags, row_of, settings, texts, turn, wrong_glyphs
-from tools import font, generate, layout, lut
+from unicorn.arm_const import UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC
+
+from tests.camera import (BACK, DOWN, FINDER, FINDER_120, FN, FULL_PRESS, HALF_PRESS, INFO, LEFT, NEXT, OK, PREVIOUS, REAR, RIGHT, UP, SURFACE_H, SURFACE_W,
+                          VAR, Camera, PowerCut, info)
+from tests.helpers import NO_SETTINGS, PAGES, boxes, camera, choose, drawn, flags, halved, row_of, settings, texts, turn, wrong_glyphs
+from tools import font, generate, layout, lut, stock, thumb
 from tools.build import FW
 
 OFF, MENU, HELP, CONFIRM = range(4)
@@ -45,15 +48,16 @@ def say(text, lang):
 
 
 NOTICES = range(1, 11)                                  # ui.h 里的短消息
-TITLES = [dict(failed=1), dict(failed=2), *(dict(notice=n) for n in NOTICES)]     # 1 写不进，2 等用户选留哪一份
+TITLES = [dict(failed=1), dict(failed=2), dict(plain=1), *(dict(notice=n) for n in NOTICES)]      # 1 写不进，2 等用户选留哪一份；按住 DISP 开的机
 
 
-def title(c, notice=0, failed=0, lines=255):
-    """让标题栏改说这句话：一条短消息，或者没有短消息时，为什么没有保存。"""
+def title(c, notice=0, failed=0, lines=255, plain=0):
+    """让标题栏改说这句话：一条短消息，或者没有短消息时，为什么没有保存、为什么一项都没打开。"""
     c.w8(layout.UI_AT + 8, notice)
     c.w8(layout.UI_AT + 9, lines)
     c.w32(layout.UI_AT + 12, c.now)
     c.w8(layout.KEEP_AT + 6, failed)
+    c.w8(layout.KEEP_AT + 14 + 2 * len(catalog.SETTINGS), plain)
     c.w32(layout.UI_AT, c.ui()["rev"] + 2)                  # 改完是偶数
     c.run(100)
 
@@ -579,7 +583,8 @@ class Picture(unittest.TestCase):
             for text in foot:
                 self.assertLess(24 + size(text), 960 - 24 - size("99/99") - 24, text)
             buttons = 960 - 24 - size(say("退出", lang)) - 36 - size(say("DISP 说明", lang))
-            for text in (*notices, " 组改动没能生效", "选的 LUT 不在存储卡上", "设置还没有保存到存储卡", "S5X.TXT 改过，请重新读取或保存", "回到取景后自动保存", "正在录像，停止后生效"):
+            for text in (*notices, " 组改动没能生效", "选的 LUT 不在存储卡上", "设置还没有保存到存储卡", "S5X.TXT 改过，请重新读取或保存", "回到取景后自动保存", "正在录像，停止后生效",
+                         "这次开机一项都没打开，下次照旧"):
                 self.assertLessEqual(24 + size("99" * (text[0] == " ") + say(text, lang)) + 24, buttons, text)
             self.assertLessEqual(24 + size(say("S5X.TXT 有 ", lang) + "255" + say(" 行没认出，用默认值", lang)) + 24, buttons)
 
@@ -701,6 +706,149 @@ class Picture(unittest.TestCase):
             for (label, before), (other, after) in zip(lines, lines[1:]):
                 if label == other and before[-1].isascii() and after[0].isascii():
                     self.assertIn(f"{before.split()[-1]} {after.split()[0]}", whole)
+
+
+class Finder120(unittest.TestCase):
+    """“LVF帧率”选 120 帧/秒时的取景器：只显示表面的上半，每一行重复一次。照旧排版，画好以后每两行平均成一行，放在上半。"""
+    def on(self, display, rate, strips=False, **kw):
+        """在这块屏幕上打开菜单。strips：建不了常驻图，每次整屏分条画。"""
+        return camera(prepare=lambda c: (c.switch(display, rate), setattr(c, "no_image", strips)), **kw).open_menu()
+
+    def same(self, a, b, what=None):
+        self.assertTrue(a.shown == b.shown, what)
+
+    def test_two_rows_become_one(self):
+        """红、绿、蓝各自平均，条带宽窄高矮都一样。"""
+        c, names, rnd = camera(), info()["symbols"], random.Random(3)
+        for w, h in ((1024, 16), (2, 2), (6, 4), (958, 16), (30, 540)):
+            rows = [[rnd.choice((0, 0xFFFF, rnd.getrandbits(16))) for _ in range(w)] for _ in range(h)]
+            raw = b"".join(struct.pack(f"<{w}H", *row) for row in rows)
+            want = [(p >> 11) + (q >> 11) >> 1 << 11 | (p >> 5 & 63) + (q >> 5 & 63) >> 1 << 5 | (p & 31) + (q & 31) >> 1
+                    for a, b in zip(rows[::2], rows[1::2]) for p, q in zip(a, b)]
+            c.write(names["g_strip"], raw)
+            self.assertEqual(c.call(names["squeeze"], w, h), h // 2)
+            self.assertEqual(list(struct.unpack(f"<{w * h // 2}H", c.read(names["g_strip"], w * h))), want)
+            self.assertEqual(halved(raw, w), struct.pack(f"<{w * h // 2}H", *want), "下面几条测试用它当答案")
+
+    def test_it_is_the_whole_picture_with_every_two_rows_averaged(self):
+        """走遍各页、每一段说明、确认框，每一项都改一次（语言、颜色也在内）。局部重画的，也和每次整屏重画的一模一样。"""
+        whole, half, strips = self.on(2, 60), self.on(2, 120), self.on(2, 120, strips=True)
+        page, row = row_of("reset")
+        keys = [key for p in catalog.PAGES for key in (*(RIGHT, INFO, INFO, DOWN) * len(p.rows), NEXT)] + [*[NEXT] * page, *[DOWN] * row, OK, BACK, UP, LEFT]
+        back = whole.shown[whole.surfaces[0]][:2]                   # 左下角是底色
+        views = set()
+        for n, key in enumerate(keys):
+            for c in (whole, half, strips):
+                c.key(key)
+            views.add(half.ui()["view"])
+            self.assertTrue(half.screen(SURFACE_W, SURFACE_H // 2) == halved(whole.screen(SURFACE_W, SURFACE_H), SURFACE_W), (n, key))
+            self.assertTrue(half.shown[half.surfaces[0]].startswith(back * (SURFACE_W * SURFACE_H // 2)), "看不见的下半也要填满")
+            self.same(half, strips, (n, key))
+        self.assertEqual(views, {MENU, HELP, CONFIRM})
+        self.assertEqual({(w, h) for w, h, _ in half.images.values()}, {(SURFACE_W, SURFACE_H // 2)}, "常驻图也只要一半大")
+        before = half.uploads
+        half.key(UP)
+        self.assertLessEqual(half.uploads - before, 12, "挪一下光标，只重画变了的地方")
+
+    def test_switching_while_the_menu_is_open(self):
+        """两种帧率、取景器和后屏、开始和停止录像，来回换：原厂换好以后自己重画的那一帧就是对的，不用我们再补一帧。"""
+        there = {way: self.on(*way) for way in ((1, 60), (2, 60), (2, 120))}
+        c = self.on(2, 60)
+
+        def to(way, **kw):
+            n = len(c.frames)
+            c.switch(**kw)
+            c.run(10)
+            self.assertEqual([who for _, who in c.frames[n:]], ["stock"])
+            self.same(c, there[way], kw)
+        for display, rate in ((2, 120), (2, 60), (2, 120), (1, 120), (2, 120), (1, 60), (2, 60), (2, 120)):
+            to((display, rate) if display == 2 else (1, 60), display=display, rate=rate)
+        to((2, 60), recording=1)
+        to((2, 120), recording=0)
+        n = len(c.frames)
+        c.run(3000)
+        self.assertEqual(len(c.frames), n, "换好以后就不再重画")
+        c.key(DOWN)
+        there[2, 120].key(DOWN)
+        self.same(c, there[2, 120])
+
+    def test_it_follows_even_without_a_stock_redraw(self):
+        c, there = self.on(2, 60), {FINDER: self.on(2, 60), FINDER_120: self.on(2, 120)}
+        for panel in (FINDER_120, FINDER, FINDER_120):
+            c.w32(VAR["gui_panel"], panel)
+            c.run(150)
+            self.assertEqual(c.frames[-1][1], "ours")
+            self.same(c, there[panel])
+
+    def test_the_screen_changes_before_the_way_it_is_shown(self):
+        """眼睛离开 120 帧的取景器：原厂先记下换成了后屏，到它重画时才换显示的方式。这中间我们自己补的一帧，照后屏排版，照旧压一半，别处都是底色。"""
+        rear = self.on(1, 60)
+        back, rows = rear.shown[rear.surfaces[0]][:2], halved(rear.screen(960, 640), 960)
+        want = b"".join(rows[i:i + 1920] + back * 64 for i in range(0, len(rows), 1920)) + back * (SURFACE_W * (SURFACE_H - 320))
+        for strips in (False, True):
+            c = self.on(2, 120, strips=strips)
+            c.w32(VAR["display"], 1)
+            c.run(150)
+            self.assertEqual(c.frames[-1][1], "ours")
+            self.assertTrue(c.screen(SURFACE_W, SURFACE_H) == want, strips)
+            c.stock_frame()
+            self.same(c, rear, strips)
+
+    def test_a_redraw_in_the_middle_of_a_change(self):
+        """界面任务正改到一半，例如还在读卡，原厂这时换了方式重画：内容照旧，但要照新的方式放上去。"""
+        c, there, rev = self.on(2, 60), self.on(2, 120), layout.UI_AT
+        c.w32(rev, c.r32(rev) + 1)
+        c.finder_rate = 120
+        c.stock_frame()
+        self.same(c, there)
+        c.w32(rev, c.r32(rev) + 1)
+        c.key(DOWN), there.key(DOWN)
+        self.same(c, there)
+
+    def test_power_off_and_on(self):
+        c = self.on(2, 120)
+        c.key(DOWN)
+        c.restart()
+        self.assertEqual(c.r32(VAR["gui_panel"]), REAR)
+        c.switch(display=2)
+        c.open_menu(), c.key(DOWN)
+        there = self.on(2, 120)
+        there.key(DOWN)
+        self.same(c, there)
+        self.assertEqual(c.bad_handles, 0)
+
+    def test_the_stock_code_shows_the_upper_half(self):
+        """跑真实的原厂代码：重画的开头选哪种方式，屏幕取表面的哪一块，它自己画的东西落在哪里。菜单和相机模型用的数都从这里来。"""
+        c, at = Camera(with_program=False), VAR["gui_layers"]
+        c.uc.reg_write(UC_ARM_REG_C1_C0_2, c.uc.reg_read(UC_ARM_REG_C1_C0_2) | 0xF << 20)      # 浮点单元
+        c.uc.reg_write(UC_ARM_REG_FPEXC, 0x40000000)
+        c.real = [(0x07267000, 0x076E7000)]                                                         # 界面的整个分区
+        planes, ways = [], []
+        c.answers |= {0x066C259C: lambda a: c.write(a[0], c.read(a[1], a[2])),                      # 复制用了 NEON，模拟器里没有开
+                      0x072A323A: 1, 0x072E1C1A: 0,                                                 # 选定要画的表面，成功；放掉缓存的图，这里还没有
+                      0x06495B96: lambda a: planes.append(struct.unpack("<9I", c.read(a[0], 36))),  # 让屏幕取表面的哪一块
+                      0x065D9306: lambda a: ways.append(struct.unpack("<9f", c.read(a[0], 36)))}    # vgLoadMatrix：版面上的位置怎样变成表面上的
+        buffer = 0x0D000000
+        c.write(c.r32(at + 44) + 8, struct.pack("<4H2I", SURFACE_W, SURFACE_H, 2 * SURFACE_W, 0, buffer, buffer))
+        other = c.read(at + 56, 56)
+        shapes = {REAR: (960, 640), FINDER: (1024, 768), FINDER_120: (1024, 384)}
+        for finder, fast, panel in ((1, 0, FINDER), (1, 1, FINDER_120), (0, 1, REAR), (1, 1, FINDER_120), (1, 0, FINDER)):
+            w, h = shapes[panel]
+            with self.subTest(finder=finder, fast=fast):
+                c.w8(0x0B392EC4, finder)
+                c.w8(0x0B39334E, fast)
+                c.call(0x0734E362)
+                self.assertEqual(c.r32(VAR["gui_panel"]), panel)
+                layer = struct.unpack("<14I", c.read(at, 56))
+                self.assertEqual((layer[6:8], layer[12:14]), ((w, h), (SURFACE_W, SURFACE_H)), "看得见多大，整个表面多大")
+                self.assertEqual(planes[-1][2:8], (buffer, 2 * SURFACE_W, 0, 0, w, h), "从表面最上面一行取起")
+                c.call(0x072E0AE6)
+                across, _, _, _, down, _, left, top, _ = ways[-1]
+                self.assertEqual((left, top), (0, SURFACE_H), "OpenVG 的纵坐标自下而上，版面从最上面往下画")
+                self.assertEqual((round(across * layer[8], 2), round(top + down * layer[9], 2)), (w, SURFACE_H - h), "整个版面正好落在看得见的那一块里")
+        self.assertEqual(c.read(at + 56, 56), other, "HDMI 那一层不跟着变")
+        order = [thumb.decode_branch(site, stock.u32(site))[0] for site in (0x0727BE1A, 0x0727BE30, 0x0727BECE)]
+        self.assertEqual(order, [0x0734E362, FN["gui_begin"], FN["gui_end"]], "一次重画里，先换方式，再开始画，最后交换")
 
 
 class English(unittest.TestCase):

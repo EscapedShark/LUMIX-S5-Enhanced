@@ -75,9 +75,12 @@ LUTS = tuple(x for _, group in SERIES for x in group)
 CHOICES = {0: T("未选", "None"), **{x.number: x.name for x in LUTS}, **{CARD + i: T(f"卡上 {i + 1}", f"Card {i + 1}") for i in range(layout.CARD_LUTS)}}
 
 GROUPS = (
-    # 原厂准备图像处理参数时，“三维 LUT”这一级的两个调用点：拍照，以及取景和录像。见 firmware/features/lut.c
-    Group("lut", "图像处理的三维 LUT 换成我们的", (
+    # 前两处：原厂准备图像处理参数时，“三维 LUT”这一级的两个调用点，拍照，以及取景和录像。见 firmware/features/lut.c。
+    # 后两处：Fn 键设为“LUT选择”。松开时原厂先问这一项能不能用（0x066B9768，格调不是 V-Log 就不能），再打开它的列表。
+    # 先接打开的那一步（firmware/ui/input.c），再放行：装从前往后，撤从后往前，不会放行了却没有人接。
+    Group("lut", "图像处理的三维 LUT 换成我们的；设为“LUT选择”的 Fn 键用来暂停、恢复它，哪种格调都行", (
         Call(0x06753920, 0x065251C0, "lut_photo"), Call(0x0651E8DA, 0x065251C0, "lut_view"),
+        Call(0x0663D32A, 0x066BDDF4, "ui_on_fn"), Call(0x066BA308, 0x066B943C, "lut_key"),
     )),
 )
 

@@ -88,8 +88,8 @@ static const Lut *find(uint8_t choice) {
     return n < g_card_count ? &g_card.file.item[n].lut : 0;
 }
 
-/* 要套哪一个：开关关着，或者还没有选，都是 0。 */
-static uint8_t chosen(void) { return keep.settings.v[S_COLOR_ON] ? keep.settings.v[S_COLOR_LUT] : 0u; }
+/* 要套哪一个：开关关着，还没有选，或者按住 DISP 开的机，都是 0。 */
+static uint8_t chosen(void) { return keep.settings.v[S_COLOR_ON] && !keep.plain ? keep.settings.v[S_COLOR_LUT] : 0u; }
 
 /* 正在读卡，或者读到一半关机、还没有补读：卡上的 LUT 这时查不到，画面用的还是原来算好的那份。 */
 static bool kept(uint8_t choice) { return g_reading && g_using && (uint8_t)g_made == choice; }
@@ -243,22 +243,37 @@ uint8_t lut_idle(void) {
     uint8_t choice = keep.settings.v[S_COLOR_LUT];
     if (!keep.settings.v[S_COLOR_ON]) return LUT_SWITCHED_OFF;
     if (!choice) return LUT_NOT_CHOSEN;
+    if (keep.plain) return LUT_FITS; /* 按住 DISP 开的机，什么都没有套：标题栏说了，这里不再挑它的毛病 */
     if (lut_missing()) return LUT_GONE;
     return g_paused ? LUT_PAUSED : against(for_vlog(choice));
 }
 
 bool lut_always_full(void) { return for_vlog(chosen()); }
 
-/* ---- 暂时看原来的颜色 ---- */
+/* ---- Fn 键：暂时看原来的颜色 ---- */
 
 /* 录像时不切换，免得录进去。 */
 void lut_resume(void) {
     if (!stock_recording) g_paused = 0;
 }
 
-bool lut_toggle(void) {
+/* 有没有我们的 LUT 可切换：正套着，或者按过 Fn、暂时停着。 */
+static bool switchable(void) {
     uint32_t n = g_using;
-    if (!n || against(g_ready[n - 1u].vlog)) return false;
+    return n && !against(g_ready[n - 1u].vlog);
+}
+
+bool lut_toggle(void) {
+    if (!switchable()) return false;
     if (!stock_recording) g_paused ^= 1u;
     return true;
 }
+
+/* 原厂只在 V-Log 格调时让“LUT选择”用得了，别的格调按了 Fn 没有反应。我们的 LUT 切换得了，也算用得了；其余照它的回答，所以 V-Log 下
+ * 没有套我们的 LUT 时，打开的是它自己的列表。它在同一处还问“LUT查看助手”的 HDMI、SDI 两项，那是它自己的功能，不替它放行。 */
+static __attribute__((used)) uint32_t usable(uint32_t kind, uint32_t style, uint32_t item) {
+    return stock_is_vlog(kind, style) || (item == FN_LUT_SELECT && switchable());
+}
+
+/* 问的是哪一项，原厂放在 r7 里。 */
+__attribute__((naked)) void lut_key(void) { __asm__ volatile("mov r2, r7\n\tb.w usable"); }

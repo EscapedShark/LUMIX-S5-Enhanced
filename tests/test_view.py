@@ -1,14 +1,16 @@
-"""120Hz 取景：改完参数表，还要请原厂把平常的取景重新套用一次。
+"""120Hz 取景：改完参数表，还要请原厂把平常的取景重新套用一次；从对焦的读法换回来，要替原厂请曝光那边配合。
 
 取景的切换运行真实的原厂代码（请求队列、状态机、查模式表、提交和核对参数），传感器由模型扮演。"""
+import itertools
 import struct
 import unittest
 
 from unicorn import UC_HOOK_MEM_READ
 from unicorn.arm_const import UC_ARM_REG_CPSR
 
-from tests.camera import ALIAS, BACK, RIGHT, VAR, Camera
+from tests.camera import ALIAS, BACK, FN, RIGHT, VAR, Camera, info
 from tests.helpers import INDEX, SETTINGS_AT, camera, turn
+from tools import thumb
 
 REQUESTS, SWITCHING = VAR["view_requests"], VAR["view_switching"]
 ON = {"view.hz120": 1}
@@ -91,6 +93,198 @@ class Table(unittest.TestCase):
         self.assertEqual(row(c, 0)[2:], row(c, 1)[2:], "和原厂自己的 120 帧模式一样")
         self.assertEqual(row(c, 0)[:2], (0, 0))
         self.assertEqual(row(c, 12), (0x12, 0, 2, 120, 0x08AAC1D8))
+
+
+class Focusing:
+    """拍照取景，偶尔要一阵对焦的读法。取景的切换、曝光那边怎样挑活干、每一步做什么，全是真的原厂代码，每帧各走一步；
+    扮演的是传感器和镜头：镜头收到命令，过 reply 帧才回话。对焦的读法在模式表第 3 行，一直是 120 帧。"""
+    MODES = {0: 0x10000, 5: 0x10003, 8: 0x10000017, 0xF: 0x10001, 0x11: 0x1000B, 0x12: 0x1000C}    # 哪种取景 -> 模式号，低 8 位是在表里第几行。0 和 5 的是从相机里读出来的
+    MARKS, WORKING = VAR["rate_marks"], 0x08AB174C                                              # 曝光那边在不在干活：4 在
+
+    def __init__(self, values, reply=1, in_time=True):
+        self.c = c = live(values if isinstance(values, Camera) else camera(values))
+        self.reply, self.in_time, self.now, self.lens, self.later = reply, in_time, 0, [], []
+        c.real = [(0x06664000, 0x06665000), (0x0649D700, 0x0649FB00), (0x065A2100, 0x065A2B14), (0x06717000, 0x06719440), (0x06721500, 0x06721610),
+                  (0x06680752, 0x0668076C), (0x066807D4, 0x066807E4), (0x0672D660, 0x0672D6E0), (0x066C19E8, 0x066C19FC)]
+        c.answers = {0x066C19E2: lambda a: -c.now * 54000 // 32, 0x0649DF88: lambda a: self.MODES[a[0]],     # 倒着走的计数器；这种取景的模式号
+                     0x066C261C: lambda a: c.write(a[0], bytes(a[1])) or a[0],                              # 清零
+                     0x06505592: lambda a: not self.in_time,                                                # 这一帧来不来得及换读法，来不及就等下一帧
+                     0x0664F5BA: lambda a: self.lens.append((self.now + self.reply, a[1])) or 0,            # 给镜头的命令：做完了叫谁
+                     0x0671909C: lambda a: self.later.append(a[0]) or 0}                                    # 等一会儿再做
+        for kind, mode in self.MODES.items():
+            c.write(VIEWS + 0x40 * kind, struct.pack("<9I", mode, kind, 0x0649F1B5, *[0x0649F327] * 6))     # 0x0649F1B5 总是让换，0x0649F327 什么也不做
+            c.w32(NAMES + 4 * kind, VIEWS + 0x40 * kind)
+        c.write(MACHINE, struct.pack("<2B2xHHH2x6I", 0, 1, 0, 0, 0, 0, 0, 0, 0, VIEWS, VIEWS))
+        c.write(self.MARKS, bytes([1, 0, 0, 0, 0, 1]) + bytes(26))
+        c.w32(VAR["rate_stage"], 0), c.w32(self.WORKING, 4)
+        c.w32(VAR["sensor_rate"], 0x0A if row(c, 0)[3] == 120 else 8)
+        c.call(0x0649F9F2, self.MODES[0])
+        self.apply()
+
+    apply = Sensor.apply
+
+    def frame(self):
+        c = self.c
+        self.now += 1
+        c.tick(16)
+        done, self.later = self.later, []
+        done += [call for at, call in self.lens if at <= self.now]
+        self.lens = [job for job in self.lens if job[0] > self.now]
+        for call in done:
+            c.call(call & ~1)
+        c.call(0x065A2978), c.call(0x0671881A)                              # 曝光那边
+        c.call(TAKE_REQUEST, c.call(0x0666471C)), c.call(STEP)              # 该用哪种取景；切换往前走一步
+        self.apply()
+
+    def focus(self, on):
+        """对焦那边要，或者不要了。要的时候当场就开始换，同一帧里曝光也再走一步。"""
+        if not on:
+            self.c.call(0x06664774, 5, 0)
+        elif self.c.call(0x066648FE, 5, 1):
+            self.c.call(0x0671881A)
+
+    def leave_live_view(self):
+        """按了回放等：不管切换到哪里，取景都当作已经回到平常的。过一会儿再回来，平常的取景重新套用一次。"""
+        self.c.call(0x0672152E)
+        self.apply()
+        self.c.tick(3000)
+        self.c.w32(REQUESTS, AGAIN)
+
+    def settled(self) -> bool:
+        c = self.c
+        return not (c.r32(SWITCHING) or c.r32(MACHINE + 0x18) or c.r32(VAR["rate_stage"]) or c.r32(VAR["rate_request"]) or self.lens or self.later)
+
+    def back(self, most=1000):
+        """回到平常的取景、曝光那边也收了尾，用了几帧。"""
+        for n in range(1, most):
+            self.frame()
+            if self.settled() and self.c.r32(MACHINE + 0x1C) == VIEWS:
+                return n
+        raise AssertionError("一直没有回来")
+
+    def left(self) -> tuple:
+        """留下了什么：（对焦的标记，对焦读法进行到哪一步，传感器用的是哪种读法）。都是 0 才对。"""
+        return self.c.r8(self.MARKS + 3), self.c.r32(self.MARKS + 0x18), self.c.r32(SENSOR + 0x20)
+
+
+def unhooked(values):
+    """只改表、没有接上调用的相机。"""
+    c = camera(values)
+    c.w32(0x06664348, thumb.encode_branch(0x06664348, FN["view_rate_ready"], True))
+    return c
+
+
+class LeavingTheFocusReadout(unittest.TestCase):
+    """对完焦，从 120 帧的对焦读法换回平常的取景。平常的也是 120 帧时，走过的每一步都要和原厂 60 帧的表一样。"""
+    REPLIES, HOLDS = (1, 2, 5), (0, 1, 3, 6, 9, 20)
+
+    def after_focusing(self, values, reply, in_time, hold):
+        s = Focusing(values, reply, in_time)
+        s.focus(True)
+        for _ in range(hold):
+            s.frame()
+        s.in_time = True
+        s.focus(False)
+        return s.back(), s.left()
+
+    def test_it_takes_the_same_steps_as_the_stock_table(self):
+        for case in itertools.product(self.REPLIES, (True, False), self.HOLDS):
+            stock_way = self.after_focusing({}, *case)
+            self.assertEqual(stock_way[1], (0, 0, 0))
+            self.assertEqual(self.after_focusing(ON, *case), stock_way, case)
+
+    def test_without_the_hook_nobody_asks(self):
+        """说明为什么要接这一处：这是原厂代码自己的行为。"""
+        for reply in self.REPLIES:
+            frames, left = self.after_focusing(unhooked(ON), reply, True, 20)
+            self.assertLess(frames, self.after_focusing({}, reply, True, 20)[0], "没有等曝光那边")
+            self.assertEqual(left, (1, 0, 0), "对焦的标记留着")
+
+    def test_turned_off_halfway(self):
+        """关掉时先换回表，后撤调用：中间那一刻，和原厂一样。"""
+        c = camera({})
+        c.w32(0x06664348, camera(ON).r32(0x06664348))
+        self.assertEqual(self.after_focusing(c, 1, True, 20), self.after_focusing({}, 1, True, 20))
+
+    def test_turned_on_halfway(self):
+        """打开时先改表，后接调用。正好这时候从对焦换回来的话，标记留着；接上以后，取景重新套用的那一次一起收拾掉。"""
+        s = Focusing(unhooked(ON))
+        s.focus(True)
+        for _ in range(20):
+            s.frame()
+        s.focus(False)
+        s.back()
+        self.assertEqual(s.left(), (1, 0, 0))
+        s.c.w32(0x06664348, camera(ON).r32(0x06664348))
+        s.c.uc.ctl_flush_tb()                           # 这一处刚才执行过，照旧内容翻译好的要丢掉
+        s.c.w32(REQUESTS, AGAIN)
+        self.assertLess(s.back(), 20)
+        self.assertEqual(s.left(), (0, 0, 0))
+
+    def test_live_view_left_and_entered_again_halfway(self):
+        """对焦读法进行到哪一步都一样：回来以后，用的是平常的读法，什么也没有留下。"""
+        for reply, in_time, hold in itertools.product(self.REPLIES, (True, False), range(8)):
+            s = Focusing(ON, reply, in_time)
+            s.focus(True)
+            for _ in range(hold):
+                s.frame()
+            s.leave_live_view()
+            s.in_time = True
+            self.assertLess(s.back(), 100)
+            self.assertEqual(s.left(), (0, 0, 0), (reply, in_time, hold))
+
+    def test_power_off_while_a_request_is_owed(self):
+        """还欠着一次的时候关机：下次开机，取景刚启动时总是原厂自己请，不会跟着再请一次。"""
+        def started(c):
+            """开机后，平常的取景第一次启动用几帧。曝光那边还不知道传感器是哪种帧率。"""
+            s = Focusing(c)
+            c.w32(VAR["sensor_rate"], 0x11)
+            c.w32(REQUESTS, AGAIN)
+            return s.back(), s.left()
+        c, owed = camera(ON), info()["symbols"]["g_owed"]
+        s = Focusing(c, reply=5, in_time=False)
+        s.focus(True)
+        for _ in range(6):
+            s.frame()
+        s.focus(False)
+        while not c.r8(owed):
+            s.frame()
+        c.restart()
+        self.assertEqual(started(c), started(camera(ON)))
+
+    def test_it_never_waits_longer_than_the_stock(self):
+        """曝光那边停着，谁请它都没有用：原厂切换满 10 秒就往下走，我们也一样。"""
+        waited = []
+        for values in ({}, ON):
+            s = Focusing(values)
+            s.focus(True)
+            for _ in range(20):
+                s.frame()
+            s.c.w32(s.WORKING, 0)
+            s.focus(False)
+            n = 0
+            while s.c.r32(MACHINE + 0x1C) != VIEWS or s.c.r32(SWITCHING):
+                s.frame()
+                n += 1
+            waited.append(n)
+            s.c.w32(s.WORKING, 4)
+            s.back()
+            self.assertEqual(s.left(), (0, 0, 0))
+        self.assertEqual(waited[0], waited[1])
+        self.assertIn(waited[0] * 16, range(10_000, 10_100))
+
+    def test_only_the_views_we_changed(self):
+        """录像、录像待机、原厂自己的 120 帧取景，标记还在也不插手。"""
+        def asked(kind):
+            s = Focusing(ON)
+            s.c.w32(MACHINE + 0x18, VIEWS + 0x40 * kind), s.c.w32(MACHINE + 0x1C, VIEWS + 0x40 * 5)
+            s.c.answers[FN["view_rate_ready"]] = 1      # 原厂说帧率已经对了
+            s.c.w8(s.MARKS + 2, 1), s.c.w8(s.MARKS + 3, 1)
+            return s.c.call_site(0x06664348), s.c.r32(VAR["rate_request"]), s.c.read(s.MARKS + 2, 2)
+        for kind in (8, 0xF, 0x11):
+            self.assertEqual(asked(kind), (1, 0, b"\1\1"), hex(kind))
+        for kind in (0, 0x12):
+            self.assertEqual(asked(kind), (0, 6, b"\0\0"), hex(kind))
 
 
 class Restart(unittest.TestCase):

@@ -56,6 +56,14 @@ bool evf_active(void) {
     return d == 2u || (d != 1u && stock_display_fallback == 1u);
 }
 
+/* “LVF帧率”选了 120 帧/秒，又在拍照的档位上、没有录像、不在回放、没有接 HDMI 时，取景器是这样。
+ * 不查这些条件，只看原厂界面现在用哪种方式：它只在原厂重画的开头改，屏幕取表面的哪一块也在那时一起换，然后才开始画。
+ * 我们画的时候都在同一个任务里、在那以后，所以它说的总是这一帧会怎样显示。那些条件变得更早，那时屏幕还没有换。 */
+bool rows_doubled(void) {
+    enum { EVF_120 = 12 };
+    return stock_gui_panel == EVF_120;
+}
+
 bool in_live_view(void) {
     enum { LIVE = 0x1001 };
     uint16_t screen = stock_gui_screen;

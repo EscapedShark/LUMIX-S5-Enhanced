@@ -1304,7 +1304,7 @@ class Saved(unittest.TestCase):
         self.assertIn("对焦记录（测试用）：关", text)
         self.assertNotIn("\n对焦记录：", text)
         self.assertNotIn("取过电池", text)
-        self.assertRegex(self.cam(camera(LOG))[1], "\n\n对焦记录：没有。打开以后录像才会记；读出来以前取过电池，也就没有了$")
+        self.assertRegex(self.cam(camera(LOG))[1], "\n\n对焦记录：没有。打开以后录像才会记；读出来以前取过电池，或者关机放了半天以上，也就没有了$")
         t = Tape().roll(30).stop()
         in_menu(t.c, "focus.log", 0)
         text = self.cam(t.c)[1]

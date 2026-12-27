@@ -54,18 +54,20 @@ struct Frame: Equatable, Sendable {
 
 enum LumixError: Error, Equatable, CustomStringConvertible {
     case refused(String, UInt16)        // 做什么的时候，相机回答了什么。连线是好的
+    case unclear                        // 问在不在录像，相机答了，可是看不出来
     case closed                         // 相机那一头的会话已经没有了，要重新连接
 
     var description: String {
         switch self {
         case .refused(let what, let code): "\(what)：相机答 0x\(String(code, radix: 16))"
+        case .unclear: "看不出在不在录像，相机正忙，或者别的画面盖着"
         case .closed: "相机说会话没有打开"
         }
     }
 }
 
 /// 松下相机“PC(Tether)”模式的协议。编号和格式出自 libgphoto2、Tethr 和 lumix-USB-tether-monitor-android 三个开源项目，
-/// 后者在 S5 上实测过。“对焦框放到画面的这一处”这几个项目里都没有，是从 S5 V2.90 固件里读出来的。对焦、拍照和录像的命令，tests/test_tether.py 都交给原厂程序跑过。
+/// 后者在 S5 上实测过。“对焦框放到画面的这一处”这几个项目里都没有，是从 S5 V2.90 固件里读出来的。对焦、拍照和录像的命令，在不在录像，tests/test_tether.py 都交给原厂程序跑过。
 ///
 /// 只负责把一件事翻译成命令。什么时候做、出错怎么办，由 LiveSession 决定。
 struct Lumix: Sendable {
@@ -172,9 +174,16 @@ struct Lumix: Sendable {
 
     func record(_ on: Bool) async throws { try await ask(on ? "开始录像" : "停止录像", Command.record, on ? Item.recordStart : Item.recordStop) }
 
-    /// 是不是正在录像。相机这会儿忙、没有说时没有。
+    /// 是不是正在录像。看不出来时没有。
+    ///
+    /// 相机答的不只是和否（固件 0x0655541A，发出来时 3 和 4 对调）：0 是取景，1 在录，2、4 在回放，5 在做长曝光降噪。3 是别的画面盖着，或者正忙：
+    /// 没有录时打开的菜单是它，录着时打开的感光度、白平衡这些设置也是它，还没有对完焦的时候也是，所以看不出来。
     func recording() async throws -> Bool? {
-        try await ask("读录像状态", Command.read, Item.recordState, accept: [PTPReply.busy]).data.u16(8).map { $0 != 0 }
+        switch try await ask("读录像状态", Command.read, Item.recordState, accept: [PTPReply.busy]).data.u16(8) {
+        case 1: true
+        case 0, 2, 4, 5: false
+        default: nil
+        }
     }
 
     /// 按一下快门，相机过一会儿自己松开，和手按机身上的一样：先对焦再拍，自拍、连拍照相机上的设置来，照片存进相机的卡里。

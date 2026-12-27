@@ -85,7 +85,7 @@ final class LiveSession: @unchecked Sendable {
     private var developed: [Developed] = [], tally = Tally()
     // 下面这些只有 run()、它之后的 finish()，和接在后面的那一次用。
     private var opened = false          // 动过相机，走之前要收好
-    private var recording: Bool?        // 告诉过用户的状态
+    private var recording: Bool?        // 告诉过用户的状态。没有就是不知道
     private var pressed: Press?
     private var looked: ContinuousClock.Instant?, refusals = 0         // 上一次问录像状态；接连几次不肯说
     private var shot: Shot?
@@ -275,9 +275,8 @@ final class LiveSession: @unchecked Sendable {
                 try? await camera.open()
                 try? await grant(.record(false), news)
             }
-            if areaBefore != nil {
-                await lookAgain(news)
-                if recording != true { try? await giveBackArea(news) }
+            if areaBefore != nil, await lookAgain(news), recording == false {   // 看不出来就先不还，免得正录着，焦点跑掉。还记着，下次接上可以再还
+                try? await giveBackArea(news)
             }
             try? await camera.stopLive()
             try? await camera.close()
@@ -327,32 +326,55 @@ final class LiveSession: @unchecked Sendable {
         }
     }
 
-    /// 要紧的时候马上再问一次：上一次问可能是一秒以前，后来机身上的录像键说不定按过。相机正忙就等一等；不知道“开始”按下去没有，就等到有结果。问不到，就照上次知道的。
-    private func lookAgain(_ news: @Sendable (News) async -> Void) async {
-        if let expected { return await learn(expected, news) }
-        do {
-            while true {
-                try await patiently { if try await !look(news) { throw LumixError.refused("读录像状态", PTPReply.busy) } }
-                guard doubtful else { return }
-                await rest()
+    /// 要紧的时候马上再问一次：上一次问可能是一秒以前，后来机身上的录像键说不定按过。看不出来就等一等再问，一共 times 次；
+    /// 不知道“开始”按下去没有，就等到有结果。问不到，就照上次知道的。返回 false：相机答了，可是看不出来。
+    @discardableResult
+    private func lookAgain(_ news: @Sendable (News) async -> Void, times: Int = 5) async -> Bool {
+        if let expected {
+            await learn(expected, news)
+            return true
+        }
+        while true {
+            var clear = true
+            do { try await patiently(times: times) { if try await !look(news) { throw LumixError.unclear } } } catch {
+                note("\(error)")
+                guard error as? LumixError == .unclear else { return true }
+                clear = false
             }
-        } catch { note("\(error)") }
+            guard doubtful else { return clear }
+            await rest()
+        }
     }
 
-    /// 问一次在不在录。返回相机肯不肯说。刚在这里按过的话，它要过一会儿才改口：还没有改就先不听，一改过来，以后都照它说的。
+    /// 问一次在不在录。返回看不看得出来。刚在这里按过的话，它要过一会儿才改口：还没有改就先不听，一改过来，以后都照它说的。
     private func look(_ news: @Sendable (News) async -> Void) async throws -> Bool {
-        guard let now = try await camera.recording() else { return false }
-        if let fresh, now != fresh.on { return true }
+        let now = try await camera.recording()
+        if let fresh, now != fresh.on { return now != nil }
+        if fresh == nil, let pressed, pressed.on, now != true { await missed(pressed, now, news) }
+        guard let now else { return false }
         if pressed?.on == false, now { recording = nil }        // 答应了停，却还在录：不是刚开始的
         pressed = nil
         await learn(now, news)
         return true
     }
 
+    /// 按了“开始”，过了那一阵也没有看到录起来：相机的菜单一直开着，看不出来；或者它答应了却没有录，例如卡满了。
+    /// 不能接着说在录，还要说一声：没有录上的话，用户会以为录着。
+    private func missed(_ press: Press, _ now: Bool?, _ news: @Sendable (News) async -> Void) async {
+        pressed = nil
+        if press.sure || now == nil { (recording, shot) = (now, nil) }
+        note("按了开始录像，没有看到它录起来，相机\(now == nil ? "答的看不出来" : "说没有在录")")
+        guard press.sure else { return }                        // 没有等到回音的，那时就说过没有成功了
+        await news(.recording(false))
+        await news(.failed(.record(true), "没有看到相机录起来，看一眼它的屏幕"))
+    }
+
     /// 刚在这里按过录像，相机还没有改口的那一阵才有。
     private var fresh: Press? { pressed.flatMap { clock.now < $0.until ? $0 : nil } }
     /// 那一阵照按的算：在录，还是没有在录。
     private var expected: Bool? { fresh.flatMap { $0.sure ? $0.on : nil } }
+    /// 在这里按的“开始”相机答应了，还没有看到它录起来。这时要停，就不用再问。
+    private var unseen: Bool { pressed.map { $0.on && $0.sure } ?? false }
     /// 按是按了，不知道按下去没有。
     private var doubtful: Bool { fresh?.sure == false }
 
@@ -374,7 +396,9 @@ final class LiveSession: @unchecked Sendable {
         do {
             switch wish {
             case .record(let on):
-                await lookAgain(news)
+                if on {
+                    if await !lookAgain(news), recording == false { recording = nil }       // 现在看不出来：机身上的录像键说不定刚按过
+                } else if !unseen { await lookAgain(news, times: 1) }       // 要停就马上停，不等看清楚：没有在录时相机不理
                 if recording != on { try await on ? startRecording() : stopRecording() }        // 已经是那样了，就不用再按
                 if !on { shot = nil }
                 recording = on
@@ -391,7 +415,8 @@ final class LiveSession: @unchecked Sendable {
             if error is CancellationError { return }            // 要走了，还没有动相机
             note("\(error)")
             switch wish {
-            case .record(let on): await news(.failed(wish, on ? "开始录像没有成功" : "停止录像没有成功，相机可能还在录"))
+            case .record(false): await news(.failed(wish, "停止录像没有成功，相机可能还在录"))
+            case .record(true): await news(.failed(wish, recording == nil ? "开始录像没有成功，也可能已经在录了，看一眼相机的屏幕" : "开始录像没有成功"))
             case .shoot: await news(.failed(wish, "相机现在不能拍照"))
             case .focusAt: await news(.failed(wish, "相机现在不能对焦在这里"))
             case .giveBackArea: await news(.failed(wish, "对焦区域没有换回去"))
@@ -520,8 +545,8 @@ final class LiveSession: @unchecked Sendable {
     }
 
     /// 相机退出菜单、换画面的那一小会儿什么都不肯，所以隔一下再试，几次都不肯才算数。
-    private func patiently<T>(_ act: () async throws -> T) async throws -> T {
-        for _ in 0..<4 {
+    private func patiently<T>(times: Int = 5, _ act: () async throws -> T) async throws -> T {
+        for _ in 1..<times {
             do { return try await act() } catch let error as LumixError where error != .closed { try? await Task.sleep(for: .seconds(pace.changing)) }
         }
         return try await act()

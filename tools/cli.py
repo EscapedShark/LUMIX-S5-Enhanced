@@ -284,12 +284,14 @@ def cmd_unlock(args) -> int:
             print("\n没有修改相机：先在相机里关闭 Wi-Fi 和蓝牙，再重新进入服务模式。")
             return 1
         if before.base.kind == "compatible":
-            print("\n底座已经装好，不需要首次解锁。相机正常关机，把卡插到读卡器，运行 ./s5 card /Volumes/卡名；装回相机后取一次电池，新程序才会载入。")
+            print("\n底座已经装好，不需要首次解锁。拔下 USB 线，相机正常关机，把卡插到读卡器，运行 ./s5 card /Volumes/卡名；装回相机后取一次电池，新程序才会载入。")
             return 0
         if before.base.kind != "stock":
             print("\n没有修改相机：认不出它的底座，不猜着刷。提 issue 时请附上上面这几行。")
             return 1
         if "--apply" not in flags:
+            if before.unlocked:
+                install.require_ready()             # 接着就要去更新了：要先知道卡上的是这台电脑写好的那一份
             print("\n只读检查通过，没有修改相机。" + (f"这次开机已经解锁了，直接去更新。{UPDATE}" if before.unlocked else "下一步：./s5 unlock --apply"))
             return 0
         install.require_ready()
@@ -370,7 +372,7 @@ def _save_focus(memory, path: Path, fresh=False) -> int:
     if not any(c.frames for c in log.clips):
         if fresh and not other:
             saved.unlink()          # 里面没有要留的，下次好用同一个名字
-        print("\n没有记到任何一段，没有存表格。看看上面“设置”里，“对焦记录（测试用）”是不是开着；开着也没有，就是取过电池，或者电池用光过，那几段要重拍"
+        print("\n没有记到任何一段，没有存表格。看看上面“设置”里，“对焦记录（测试用）”是不是开着；开着也没有，就是取过电池、电池用光过，或者关机放了半天以上，那几段要重拍"
               + (f"。不过{other}，不是同一版，也可能是没有读对。原始的内存在 {saved.name}" if other else ""), file=sys.stderr)
         return 1
     tables = focuslog.save(log, path)

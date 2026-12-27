@@ -668,7 +668,7 @@ def roll(log: Log) -> list[str]:
 def summary(log: Log) -> list[str]:
     """每段几行。"""
     if not log.made:
-        return ["对焦记录：没有。打开以后录像才会记；读出来以前取过电池，也就没有了"]
+        return ["对焦记录：没有。打开以后录像才会记；读出来以前取过电池，或者关机放了半天以上，也就没有了"]
     held = sum(len(c.frames) for c in log.clips)
     gone = f"最早的 {log.total - held:,} 帧已经被盖掉了" if log.total > held else "都还在"
     out = [f"对焦记录：一共 {log.made} 段，{log.total:,} 帧，{gone}"]

@@ -267,6 +267,7 @@ static void housekeeping(void) {
 
 void ui_on_raw(uint32_t source, uint32_t *state) {
     (void)source;
+    if (state) session_keys(state);
     if (!session_enter() || !state) return;
     bool shutter = state[1] & SHUTTER;
     if (shutter && ui.view != VIEW_OFF) g_close_soon = true;
@@ -284,8 +285,17 @@ int ui_on_setup_menu(void) {
     return 1;
 }
 
-/* 画面上没有 LUT 时交还原厂，它会打开自己的 LUT 列表。 */
-int ui_on_fn(void) { return session_enter() && ui.view == VIEW_OFF && lut_toggle(); }
+/* 松开 Fn 键，原厂正要打开这一项的列表。设成“LUT选择”，又有我们的 LUT 可切换，就只切换，不打开列表，和原厂自己那些按一下就换的功能一样。
+ * 底座在列表打开以后还有一个回调（on_fn_lut），不能等到那里：按键已经归列表管，画面上却没有列表，再按 Fn 没有反应，
+ * 左键和 SET 会打开原厂的 LUT 菜单。
+ * 没有切换成的交还原厂，V-Log 时它会打开自己的 LUT 列表；别的格调它本来就不会打开，这里也不打开。 */
+void ui_on_fn(uint32_t kind, uint32_t item) {
+    if (item == FN_LUT_SELECT) {
+        if (session_enter() && ui.view == VIEW_OFF && lut_toggle()) return;
+        if (!stock_is_vlog(0u, stock_photo_style)) return;
+    }
+    stock_open_item(kind, item);
+}
 
 /* ---- 触摸 ----
  * packet：[0] 横、[1] 纵、[4] 状态（1 按下，2 抬起，3 移动，0 取消）。 */

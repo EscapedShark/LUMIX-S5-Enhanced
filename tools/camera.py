@@ -198,9 +198,9 @@ def report(read) -> str:
         return ("没有底座：相机还是原厂固件，不会载入 S5_MOD.BIN。还没有装过的，照 docs/first-install.md 从头做；"
                 "刚做过版本更新的，是更新没有成功，从第 2 步重来。")
     if not loaded and any(table[0x40:]):        # 来不及记下错误；记着的错误，是更早一次的
-        return "程序没有载入：载入到一半停下了，多半是那时关了机。取出电池约 10 秒再装上，开机按一个键，等一两秒再关"
+        return "程序没有载入：载入到一半停下了，多半是那时关了机。拔下 USB 线，关机，取出电池约 10 秒再装上，开机按一个键，等一两秒再关"
     if not loaded and not error:                # 还没有轮到加载器
-        return "程序没有载入：取过电池以后，还没有插着卡按过键，第一次按键时才载入"
+        return "程序没有载入：取过电池，或者关机放了半天以上，之后还没有插着卡按过键。第一次按键时才载入"
     where = f"（卡槽 {2 if drive else 1}）" if loaded else ""         # 启动段都没有载入的话，两张卡都试过，加载器不记是哪一张
     loaded = loaded and error < 0x81            # 加载器只管启动段；主程序没读好时它也记着“已载入”
     lines = [f"底座：接口版本 {abi}，程序{'已载入' if loaded else '没有载入'}{where}，错误：{ERRORS.get(error, hex(error))}"]
@@ -216,7 +216,7 @@ def report(read) -> str:
     other = other_version(read)
     lines.append(f"程序：{build}，" + (f"{other}：不是同一版，下面的解读可能对不上" if other else "和电脑上的源码是同一版"))
     if other:                                   # 升级以后来看的，多半是这两样，用不着换源码
-        lines.append(f"刚换过程序的话，先看两样：取过电池没有（取出约 10 秒再装上），卡槽 {2 if drive else 1} 那张卡换了没有")
+        lines.append(f"刚换过程序的话，先看两样：取过电池没有（先拔下 USB 线，取出约 10 秒再装上），卡槽 {2 if drive else 1} 那张卡换了没有")
     if bytes_ != size:
         return "\n".join(lines + [f"诊断区大小不同（相机 {bytes_}，本地 {size}），解不开。真要看这一版，再切换到对应的源码版本来读"])
 
@@ -224,11 +224,14 @@ def report(read) -> str:
         lines.append(view(read))
     except CameraError as e:                                                    # 存下来的内存里可能没有
         lines.append(f"取景：{e}")
-    keep = read(layout.KEEP_AT, 9 + len(catalog.SETTINGS))                      # firmware/core/settings.h 的 Keep
+    count = len(catalog.SETTINGS)
+    keep = read(layout.KEEP_AT, 15 + 2 * count)                                 # firmware/core/settings.h 的 Keep，最后一个是 plain
     _, _, unsaved, failed, later = struct.unpack_from("<I4B", keep)
     failed = {1: "程序所在的卡写不进", 2: "程序所在的卡上的 S5X.TXT 在电脑上改过，等用户选留哪一份", 4: "另一张卡上也有程序，设置却没有写进"}.get(failed)
-    spare = {1: "另一张卡上留了一份", 2: "另一张卡也没有写成"}.get(keep[-1])
-    state = [t for on, t in ((unsaved, "有改动还没写卡"), (failed, failed), (unsaved and failed and spare, spare), (later, "等录像停止后生效")) if on]
+    spare, plain = {1: "另一张卡上留了一份", 2: "另一张卡也没有写成"}.get(keep[8 + count]), keep[-1]
+    if plain:
+        lines += ["", "这次开机按住了 DISP：下面的设置一项都没有打开，关机再开就照旧"]
+    state = [t for on, t in ((unsaved, "有改动还没写卡"), (failed, failed), (unsaved and failed and spare, spare), (later and not plain, "等录像停止后生效")) if on]
     lines += ["", "设置" + (f"（{'，'.join(state)}）" if state else "")]
     for i, s in enumerate(catalog.SETTINGS):
         v = keep[8 + i]
@@ -236,7 +239,12 @@ def report(read) -> str:
 
     from . import focuslog
     value = {name: struct.unpack_from(f"<{n}I", data, at) for name, at, n, _ in fields}
-    names = lambda bits: "、".join(g.name for i, g in enumerate(catalog.GROUPS) if (bits[0] | bits[1] << 32) >> i & 1) or "无"
+
+    def names(bits):
+        on = bits[0] | bits[1] << 32
+        if on and other:                        # 哪一位是哪一组，每一版不一样
+            return f"{bin(on).count('1')} 组，不是同一版，认不出是哪几组"
+        return "、".join(g.name for i, g in enumerate(catalog.GROUPS) if on >> i & 1) or "无"
     lines += ["", "诊断"]
     for name, _, n, note in fields:
         v = value[name]

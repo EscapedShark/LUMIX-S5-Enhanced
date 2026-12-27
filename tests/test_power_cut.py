@@ -13,12 +13,12 @@ from collections import defaultdict
 from pathlib import Path
 
 import catalog
-from tests.camera import BACK, DOWN, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, Camera, program
+from tests.camera import BACK, BITS, DOWN, INFO, LEFT, NEXT, OK, PREVIOUS, RIGHT, UP, Camera, program
 from tests.helpers import NO_SETTINGS, Cards, camera, changed, choose, effect, flags, on_card, row_of, settings, settings_file, turn, wrong_glyphs
 from tests.video import Follower
 from tools import layout, lut
 
-MENU = 1
+MENU, DISP = 1, BITS[INFO]
 CUTS = os.environ.get("S5_CUTS", "150")
 JOBS = max(2, (os.cpu_count() or 4) // 3)               # 几个流程同时跑
 
@@ -135,7 +135,7 @@ BEFORE = {**NO_SETTINGS, "video.menu": 1}
 FIRST = {**BEFORE, "video.unlimited": 1}
 BOTH = {**FIRST, "video.unlock": 1}
 FACTORY = {**BOTH, "video.menu": 2}
-EVERYTHING = {s.key: len(s.values) - 1 for s in catalog.SETTINGS}
+EVERYTHING = {**{s.key: len(s.values) - 1 for s in catalog.SETTINGS}, "color.lut": catalog.LUTS[0].number}      # 最后一个 LUT 是卡上的，这里的卡上没有
 
 
 class Changing(Sweep, unittest.TestCase):
@@ -219,6 +219,23 @@ class Recovering(Sweep, unittest.TestCase):
         return c
 
 
+class Holding(Sweep, unittest.TestCase):
+    """按住 DISP 开机：等着看按得够不够久，然后把全部改动撤掉。停在哪一步，下一次开机都照旧。"""
+    valid = (EVERYTHING,)
+    steps = (lambda c: c.raw(down=DISP), lambda c: c.tick(1000), lambda c: c.stock_frame(), lambda c: c.tick(1000), lambda c: c.stock_frame(),
+             lambda c: c.raw(up=DISP), lambda c: c.live_view())
+
+    @staticmethod
+    def start():
+        c = camera(EVERYTHING)
+        c.restart()
+        return c
+
+    def run_all(self, c):
+        super().run_all(c)
+        assert changed(c) == set(), "没有断电时，这一次应当一项都没打开"
+
+
 class Loading(Sweep, unittest.TestCase):
     """装上电池后的第一次载入，所有功能都开着。底座的加载器上了锁就不再重试：断在它记下“已载入”之前，之后是一台
     原厂相机，直到再取一次电池；断在上锁之前，下次开机会自己载入。"""
@@ -235,6 +252,11 @@ class Loading(Sweep, unittest.TestCase):
             return
         assert c.loader("ldr_setup_menu_handler") == 0 and c.event(DOWN) == 0 and c.touch(100, 100, 1) == 0
         assert changed(c) == set(), "没有载入完时，不会再有人来收尾，原厂内存一个字节都不能动"
+
+
+class LoadingWithDispHeld(Loading):
+    """取过电池，按着 DISP 时载入，按满了才松开：这一次一项都不打开，下一次照旧。"""
+    steps = (lambda c: c.raw(down=DISP), lambda c: c.tick(2000), lambda c: c.raw(up=DISP))
 
 
 class LoadingFromTheOther(Loading):

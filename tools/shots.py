@@ -14,10 +14,10 @@ def _png(raw: bytes, w: int, h: int, to: Path):
 
 def take(out: Path) -> list[Path]:
     import catalog
-    from tests.camera import DOWN, INFO, NEXT, OK, RIGHT, VAR
+    from tests.camera import DOWN, INFO, NEXT, OK, RIGHT, SURFACE_H, SURFACE_W, VAR
     from tests.helpers import camera, row_of
     out.mkdir(parents=True, exist_ok=True)
-    for old in (*out.glob("lcd-*.png"), *out.glob("evf-*.png")):    # 页和行会变，旧的留着会看错
+    for old in (*out.glob("lcd-*.png"), *out.glob("evf*-*.png")):   # 页和行会变，旧的留着会看错
         old.unlink()
     made = []
     for name, evf, (w, h), language in (("lcd", False, (960, 640), 0), ("evf", True, (1024, 768), 0), ("lcd-英文", False, (960, 640), 1), ("evf-英文", True, (1024, 768), 1)):
@@ -45,4 +45,7 @@ def take(out: Path) -> list[Path]:
         shot("确认")
         c.run(600), c.key(OK)                   # 出来半秒后才能确认
         shot("恢复之后")
+    c = camera(prepare=lambda c: c.switch(2, 120)).open_menu()    # 每秒 120 帧的取景器排版一样，只是每两行并成一行，看一张就够
+    made.append(out / f"evf120-1-{catalog.PAGES[0].title}.png")
+    _png(c.finder(), SURFACE_W, SURFACE_H, made[-1])
     return made

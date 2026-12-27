@@ -42,8 +42,10 @@ bool overlay_size(int32_t *w, int32_t *h) {
 
 static bool notice_over(void) { return clock_ms() - ui.notice_ms >= (ui.notice == NOTICE_UNKNOWN_LINES ? 3u : 1u) * NOTICE_MS; } /* 有几行没认出来，只说这一次，要看得清 */
 
-/* 没有人按键，画面也该换了：换了一块屏幕、短消息到时间了、LUT 套不套得上变了。 */
-bool overlay_aged(void) { return g_scene.evf != evf_active() || (g_scene.notice && notice_over()) || g_scene.lut_idle != lut_idle(); }
+/* 没有人按键，画面也该换了：换了一块屏幕或显示的方式、短消息到时间了、LUT 套不套得上变了。 */
+bool overlay_aged(void) {
+    return g_scene.evf != evf_active() || g_scene.doubled != rows_doubled() || (g_scene.notice && notice_over()) || g_scene.lut_idle != lut_idle();
+}
 
 void overlay_restarted(void) {
     g_render = (Lock){ 0 };
@@ -64,7 +66,8 @@ static bool take_scene(Scene *to, uint32_t *rev) {
         .missing = (uint8_t)features_missing(), .active = (uint8_t)features_active(),
         .unsaved = keep.unsaved, .save_failed = keep.save_failed, .spare = keep.spare == SPARE_SAVED,
         .recording = keep.apply_later, .later = features_waiting(),
-        .lut_idle = lut_idle(), .lut_always_full = lut_always_full(), .slot = keep.drive + 1u, .settings = keep.settings,
+        .lut_idle = lut_idle(), .lut_always_full = lut_always_full(), .plain = keep.plain, .slot = keep.drive + 1u, .doubled = rows_doubled(),
+        .settings = keep.settings,
     };
     for (uint32_t i = 0; to->missing && i < SETTING_COUNT; ++i) to->refused[i] = feature_missing((uint8_t)i);
     if (lut_trouble(to->lut_idle)) to->refused[S_COLOR_LUT] = 1;
@@ -106,7 +109,7 @@ static bool paint_scene(const Scene *next, int32_t surface_w, int32_t surface_h)
     s.w = w;
     s.h = h;
     menu_draw(&g_scene, w, h);
-    return canvas_show(surface_w, surface_h);
+    return canvas_show(surface_w, surface_h, g_scene.doubled);
 }
 
 /* 菜单没能画完整，它就不在屏幕上，但按键还会被它吃掉。关掉它，把按键还给原厂。
@@ -140,6 +143,7 @@ static Drew paint(uint32_t display, uint32_t surface, bool ours, bool on_screen,
         /* 我们发起的帧下面没有原厂画面，必须画满：菜单刚关，或状态正在改，就重复上一次的内容。 */
         if (!s.w || (!ours && ui.view == VIEW_OFF)) return DREW_NOTHING;
         next = g_scene;
+        next.doubled = rows_doubled(); /* 内容照旧，但要照屏幕现在的方式放上去 */
         s.repeated = true;
     }
     uint32_t started = clock_ms();

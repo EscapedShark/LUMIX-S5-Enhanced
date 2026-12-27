@@ -18,16 +18,20 @@ class Presenting(unittest.TestCase):
     def setUp(self):
         self.c = camera().open_menu()
 
+    def fast(self, **kw):
+        """眼睛贴着每秒 120 帧的取景器。"""
+        return camera(prepare=lambda c: c.switch(2, 120), **kw).open_menu()
+
     def test_an_input_is_shown_without_a_stock_redraw(self):
-        c = self.c
-        asks, n = c.redraws, len(c.frames)
-        for k in (DOWN, RIGHT, INFO, INFO, NEXT, UP):
-            before = c.screen()
-            c.key(k)
-            self.assertFalse(c.screen() == before)
-        self.assertEqual(c.redraws, asks)
-        self.assertEqual([w for _, w in c.frames[n:]], ["ours"] * 6, "一次输入一帧，不多画")
-        self.assertLessEqual(max(c.diag("latency")), 20)
+        for c in (self.c, self.fast()):
+            asks, n = c.redraws, len(c.frames)
+            for k in (DOWN, RIGHT, INFO, INFO, NEXT, UP):
+                before = c.screen()
+                c.key(k)
+                self.assertFalse(c.screen() == before)
+            self.assertEqual(c.redraws, asks)
+            self.assertEqual([w for _, w in c.frames[n:]], ["ours"] * 6, "一次输入一帧，不多画")
+            self.assertLessEqual(max(c.diag("latency")), 20)
 
     def test_nothing_is_drawn_while_nothing_changes(self):
         n = len(self.c.frames)
@@ -151,35 +155,36 @@ class Presenting(unittest.TestCase):
         self.assertGreaterEqual(c.diag("stuck"), 1)
 
     def test_both_displays_show_the_same(self):
+        """另一层是 HDMI。接着 HDMI 时原厂不用每秒 120 帧，所以只看平常的。"""
         c = camera(layers=2).open_menu()
         n = len(c.frames)
         c.key(DOWN)
-        self.assertEqual(sorted(s for s, _ in c.frames[n:]), sorted(c.surfaces))
+        c.run(2000)
+        self.assertEqual(sorted(s for s, _ in c.frames[n:]), sorted(c.surfaces), "各一帧，不会你追我赶")
         self.assertTrue(c.screen(layer=0) == c.screen(layer=1))
         c.key(BACK)
         self.assertFalse(c.hooked())
 
     def test_closed_under_a_frame_of_ours_keeps_the_surface_covered(self):
         """菜单在我们的帧开始之后被关掉：这一帧必须仍然画满，随后换回原厂画面。"""
-        c = self.c
-        real, picture = c.on_gui_end, c.screen()
+        for c in (self.c, self.fast()):
+            real, picture = c.on_gui_end, dict(c.shown)
 
-        def close_first(a):
-            rev, = struct.unpack("<I", c.read(layout.UI_AT, 4))
-            c.write(layout.UI_AT, struct.pack("<IB", rev + 2, OFF))
-            return real(a)
-        c.on_gui_end = close_first
-        n = len(c.frames)
-        c.event(DOWN)
-        c.lose_redraws = True
-        c.run(40)
-        self.assertEqual(ours(c, n), 1)
-        self.assertNotIn(b"\x1f\xf8", c.shown[c.surfaces[0]][::2 ** 12])
-        self.assertTrue(c.screen()[:960 * 2 * 57] == picture[:960 * 2 * 57])
-        c.lose_redraws = False
-        c.run(300)
-        self.assertEqual(c.frames[-1][1], "stock")
-        self.assertFalse(c.hooked())
+            def close_first(a):
+                rev, = struct.unpack("<I", c.read(layout.UI_AT, 4))
+                c.write(layout.UI_AT, struct.pack("<IB", rev + 2, OFF))
+                return real(a)
+            c.on_gui_end = close_first
+            n = len(c.frames)
+            c.event(DOWN)
+            c.lose_redraws = True
+            c.run(40)
+            self.assertEqual(ours(c, n), 1)
+            self.assertTrue(c.shown == picture, "整个表面都是原来的内容")
+            c.lose_redraws = False
+            c.run(300)
+            self.assertEqual(c.frames[-1][1], "stock")
+            self.assertFalse(c.hooked())
 
     def test_unknown_stock_code_means_passive(self):
         def damage(c): c.w16(0x0727D034, 0xBF00)
@@ -255,16 +260,21 @@ class Presenting(unittest.TestCase):
 
 
 class ShortOfMemory(unittest.TestCase):
+    rate = 0                                            # 取景器每秒多少帧；0 是后屏
+
+    def camera(self, prepare=lambda c: None):
+        return camera(prepare=lambda c: (c.switch(2, self.rate) if self.rate else None, prepare(c)))
+
     def picture(self):
         """正常情况下应有的画面。"""
-        c = camera().open_menu()
+        c = self.camera().open_menu()
         c.key(DOWN)
-        return c.screen()
+        return c.shown
 
     def test_refused_image_is_painted_in_strips_and_tried_again_later(self):
-        c = camera(prepare=lambda c: setattr(c, "no_image", True)).open_menu()
+        c = self.camera(lambda c: setattr(c, "no_image", True)).open_menu()
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
         self.assertEqual(c.images, {})
         c.no_image = False
         for _ in range(8):
@@ -272,36 +282,36 @@ class ShortOfMemory(unittest.TestCase):
         self.assertEqual(len(c.images), 1, "内存够了以后重新用整图")
 
     def test_image_that_cannot_be_drawn_is_given_back(self):
-        c = camera(prepare=lambda c: setattr(c, "image_undrawn", True)).open_menu()
+        c = self.camera(lambda c: setattr(c, "image_undrawn", True)).open_menu()
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
         self.assertEqual(c.images, {})
         self.assertGreater(c.diag("image_lost"), 0)
         self.assertEqual(c.diag("vg_error"), 0x1002)
 
     def test_running_out_later_is_noticed(self):
-        c = camera().open_menu()
+        c = self.camera().open_menu()
         c.image_undrawn = True
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
 
     def test_strips_wait_for_the_driver_to_free_memory(self):
         def tight(c): c.no_image, c.strip_room = True, 12
-        c = camera(prepare=tight).open_menu()
+        c = self.camera(tight).open_menu()
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
         self.assertGreater(c.diag("strip_retries"), 0)
 
     def crowded(self, free, *cached):
         """逛过原厂菜单、回放过照片的相机：图形内存几乎被原厂缓存的图占满。"""
         def fill(c): c.pool, c.cached = free, list(cached)
-        return camera(prepare=fill)
+        return self.camera(fill)
 
     def test_stock_caches_make_room_for_the_menu(self):
         """放掉几张缓存的图，菜单就能照常用整图画，不必退到分条。"""
         c = self.crowded(20_000, *[40_000] * 100).open_menu()
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
         self.assertEqual((len(c.images), c.diag("strip_retries"), c.diag("image_lost"), c.diag("torn")), (1, 0, 0, 0))
         self.assertEqual(c.diag("images_freed"), 100 - len(c.cached))
         self.assertGreater(len(c.cached), 30, "够用就停，不把原厂的缓存清空")
@@ -311,7 +321,7 @@ class ShortOfMemory(unittest.TestCase):
 
     def test_caches_filled_while_the_menu_is_open(self):
         """整图已经在用，原厂又把剩下的占满：继续用整图，不再去动原厂的缓存。"""
-        c = camera(prepare=lambda c: setattr(c, "pool", 3_000_000)).open_menu()
+        c = self.camera(lambda c: setattr(c, "pool", 3_000_000)).open_menu()
         c.pool, c.cached = 0, [40_000] * 100
         for _ in range(3):
             c.key(DOWN)
@@ -319,22 +329,22 @@ class ShortOfMemory(unittest.TestCase):
 
     def test_a_refused_upload_is_repeated(self):
         """往常驻图里上传时也会遇到内存不足（原厂 0x072A3488 就防着这个）。漏掉的一块不会再报错，画面却是旧的。"""
-        there = camera().open_menu()
+        there = self.camera().open_menu()
         there.key(DOWN)
-        c = camera(prepare=lambda c: setattr(c, "pool", 3_000_000)).open_menu()
+        c = self.camera(lambda c: setattr(c, "pool", 3_000_000)).open_menu()
         c.upload_needs, c.pool, c.cached = 30_000, 0, [40_000] * 10
         c.key(DOWN)
-        self.assertTrue(c.screen() == there.screen())
+        self.assertTrue(c.shown == there.shown)
         self.assertEqual((len(c.images), c.diag("image_lost"), c.diag("images_freed")), (1, 0, 4))
         c.pool, c.cached = 0, []                        # 再也腾不出来：不用这张图，改为分条
         c.key(UP), c.key(DOWN)
         self.assertEqual((c.images, c.diag("image_lost")), ({}, 1))
-        self.assertTrue(c.screen() == there.screen())
+        self.assertTrue(c.shown == there.shown)
 
     def test_strips_when_the_caches_are_not_enough(self):
         c = self.crowded(20_000, *[40_000] * 10).open_menu()
         c.key(DOWN)
-        self.assertTrue(c.screen() == self.picture())
+        self.assertTrue(c.shown == self.picture())
         self.assertEqual((c.images, c.cached, c.diag("torn")), ({}, [], 0))
 
     def test_nothing_is_taken_from_the_stock_gui_without_need(self):
@@ -353,7 +363,7 @@ class ShortOfMemory(unittest.TestCase):
 
     def test_menu_that_cannot_be_shown_closes_itself(self):
         def none(c): c.no_image, c.strip_room = True, 0
-        c = camera(prepare=none).open_menu()
+        c = self.camera(none).open_menu()
         self.assertEqual(c.ui()["view"], OFF)
         self.assertEqual(c.event(DOWN), 0, "按键已经归还原厂")
         self.assertEqual((c.diag("torn"), c.diag("torn_closed")), (1, 1))
@@ -364,15 +374,20 @@ class ShortOfMemory(unittest.TestCase):
         self.assertEqual(c.ui()["view"], MENU)
 
     def test_no_drawing_context_is_not_a_refusal(self):
-        c = camera(prepare=lambda c: setattr(c, "on_vg_get_error", lambda a: 0x1007)).open_menu()
+        c = self.camera(lambda c: setattr(c, "on_vg_get_error", lambda a: 0x1007)).open_menu()
         c.key(DOWN)
         self.assertEqual((c.ui()["view"], c.diag("image_lost"), c.diag("strip_retries")), (MENU, 0, 0))
 
     def test_stock_errors_are_left_alone_while_the_menu_is_closed(self):
-        c = camera()
+        c = self.camera()
         c.vg_error = 0x1002
         c.stock_frame()
         self.assertEqual(c.vg_error, 0x1002)
+
+
+class ShortOfMemoryAt120(ShortOfMemory):
+    """取景器每秒 120 帧时只画上半：常驻图只有一半高，分条直接画也要落在上半，画法出什么岔子都一样。"""
+    rate = 120
 
 
 if __name__ == "__main__":

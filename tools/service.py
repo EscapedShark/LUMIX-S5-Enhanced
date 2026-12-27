@@ -34,9 +34,11 @@ USB_LOCK_GATES = (
     ("usb_service", 0x88AA0DE4, 0x00FF, 0x0000, "USB/服务模式更新拦截位"),
     ("flag_2c", 0x88CC0DCC, 0x00FF, 0x0000, "USB/外设状态 2C"),
     ("flag_2b", 0x88CC0DCA, 0xFF00, 0x0000, "USB/外设状态 2B"),
-    ("status_bits", 0x88CA96AC, 0x0300, 0x0000, "系统状态门控位"),
     ("flag_da0", 0x88CC1DA0, 0x00FF, 0x0000, "全局更新锁定标志"),
 )
+# 只说明 USB 线插着，所以只看，不写，也不算阻断：线还插着就清掉它，原厂的界面任务下一次收到消息又会写回来（0x06646122 → 0x06642056 → 0x0664171A）；
+# 拔了线，相机自己清。“固件更新”能不能选（0x066924F2），线拔了以后和它无关。
+CABLE_ADDR, CABLE_MASK = 0x88CA96AC, 0x0300
 SAFETY_WIRELESS_GATES = (
     (0x88CC1C80, "Wi-Fi 活动状态"),
     (0x88CC1C82, "Wi-Fi 活动高位"),

@@ -61,9 +61,10 @@ SAME_AS_OLD = {
 NOT_AS_OLD = {("video.menu", 2), ("video.unlock", 2), ("video.hevc_rate", 1), ("video.hevc_rate", 2), ("card.format_guard", 1), ("burst.dial2", 1), ("burst.electronic", 1), ("burst.electronic", 2), ("burst.afc", 1), ("burst.afc", 2),
               ("color.on", 1), ("focus.face", 1), ("focus.log", 1)}
 # 有意与旧版不同的地方：“解锁录像格式”还带着旧版没有的 4K 47.95p 和几种全画幅规格（test_full60、test_wide）；真 24.00p 和 ALL-I 拿掉了，原因写在 firmware/features/video.c 开头。
+# 120Hz 取景多接一处调用，管从对焦读法换回来（test_view）。
 FULL_FRAME, NEW_QUALITY = ("class_48p", "sizes", "full60", "wide_sensor", "wide", "full_pick"), 0x9D
 ADDED = {("video.unlock", 1): {at for g in catalog.GROUPS if g.name in FULL_FRAME for it in g.items for at in ((it.at,) if isinstance(it, Half) else (it.at, it.at + 2))},
-         ("video.cinema", 1): {0x065255F2}}
+         ("video.cinema", 1): {0x065255F2}, ("view.hz120", 1): {0x06664348, 0x0666434A}}
 # 旧版改过、现在写法不同或者不改了的地方，结果由 test_effects 用真实的原厂代码核对。两处帧率检查换了写法，写到一半时也不会答错；
 # V-Log 只换跳转表里的一格，旧版的另外几处，有的原厂本来就是 0，有的别的格调也在用。
 REWRITTEN = {("video.unlock", 1): {0x066B7898, 0x066B789A, 0x066B789C, 0x066B789E, 0x066B78A0, 0x066B78B4, 0x066B78B6, 0x066B78B8, 0x066B78BA},
@@ -323,11 +324,11 @@ class CallSites(unittest.TestCase):
             "video_settings": (SCRATCH + 0xC000, SCRATCH + 0xD000), "video_crop": (SCRATCH + 0xC000, 2, 0, 0), "video_aspect": (), "video_first_line": (0, 1), "video_file_size": (0x2BC, SCRATCH + 0xD000, SCRATCH + 0xD004),
             "video_codec_size": (SCRATCH + 0xC000, SCRATCH + 0xD000, SCRATCH + 0xD004), "video_frame_size": (0, 3, SCRATCH + 0xC000, SCRATCH + 0xD000),
             "video_rate": (1, 2, 3, 4), "video_format_rate": (0x2BC,), "video_rate_text": (0x9B, SCRATCH + 0xD000, 2),
-            "lut_photo": (SCRATCH + 0xD000, SCRATCH + 0xE000), "lut_view": (SCRATCH + 0xD000, SCRATCH + 0xE000),
-            "focus_frame": (), "focus_locked": (), "focus_wobble": (3,), "focus_log": ()}
+            "lut_photo": (SCRATCH + 0xD000, SCRATCH + 0xE000), "lut_view": (SCRATCH + 0xD000, SCRATCH + 0xE000), "ui_on_fn": (0x12, 0xE7), "lut_key": (0, 0),
+            "focus_frame": (), "focus_locked": (), "focus_wobble": (3,), "focus_log": (), "view_rate": ()}
 
     REGS = {"video_aspect": {"r9": SCRATCH + 0xE000}, "video_rate": {"r4": SCRATCH + 0xE000, "r5": SCRATCH + 0xE000},
-            "focus_wobble": {"r4": SCRATCH + 0xE000}}      # 那一处用到的别的寄存器
+            "focus_wobble": {"r4": SCRATCH + 0xE000}, "lut_key": {"r7": 0xE7}}      # 那一处用到的别的寄存器
 
     def test_every_hook_runs_from_its_call_site(self):
         """每个钩子都真的从原厂的调用点进去一次，call_site() 会检查寄存器、栈和中断。新增钩子时在 ARGS 里补上参数。"""

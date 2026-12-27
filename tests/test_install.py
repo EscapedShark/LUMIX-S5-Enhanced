@@ -14,7 +14,9 @@ from unittest import mock
 from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_A15
 
-from tools import card, cli, install, mac, rescue, service, stock
+from tests.camera import PowerCut
+from tests.test_tether import S5
+from tools import base, card, cli, install, mac, rescue, service, stock
 
 
 def base_identity(variant=2, abi=4, version=0x010101, loader_size=0x870,
@@ -51,6 +53,7 @@ class FakeLink:
             self.memory[address] = 0x0290
         for _name, address, mask, _target, _label in service.USB_LOCK_GATES:
             self.memory[address] = mask
+        self.memory[service.CABLE_ADDR] = 0x8127         # 真机插着线时读到的
         self.writes = []
         self.stuck = set()
 
@@ -141,7 +144,8 @@ class Frames(unittest.TestCase):
                     service.ADDR_MENU_STATE, service.ADDR_MENU_INSN,
                     *(item[1] for item in service.USB_LOCK_GATES)}
         self.assertEqual(service.WRITABLE_ADDRESSES, expected)
-        self.assertEqual(len(expected), 13)
+        self.assertEqual(len(expected), 12)
+        self.assertNotIn(service.CABLE_ADDR, expected)
         cli = (Path(__file__).resolve().parent.parent / "tools/cli.py").read_text(encoding="utf-8")
         self.assertNotIn("write_u16_rmw", cli)
 
@@ -209,16 +213,55 @@ class Unlock(unittest.TestCase):
     def test_masked_writes_keep_the_neighbouring_bits(self):
         link = FakeLink()
         link.memory.update({
-            0x88AA0DE4: 0x5A01, 0x88CC0DCC: 0x7704, 0x88CC0DCA: 0x0399,
-            0x88CA96AC: 0xA7B2, 0x88CC1DA0: 0xC301, 0x88A749BE: 0x9902,
+            0x88AA0DE4: 0x5A01, 0x88CC0DCC: 0x7704, 0x88CC0DCA: 0x0399, 0x88CC1DA0: 0xC301, 0x88A749BE: 0x9902,
         })
         install.unlock(link)
         self.assertEqual(link.memory[0x88AA0DE4], 0x5A00)
         self.assertEqual(link.memory[0x88CC0DCC], 0x7700)
         self.assertEqual(link.memory[0x88CC0DCA], 0x0099)
-        self.assertEqual(link.memory[0x88CA96AC], 0xA4B2)
         self.assertEqual(link.memory[0x88CC1DA0], 0xC300)
         self.assertEqual(link.memory[0x88A749BE], 0x9904)
+
+    def test_the_cable_is_shown_but_never_in_the_way(self):
+        """插着线时这一位一直立着，清掉也会被相机写回来：只写在报告里，不去动它，也不拿它卡关。"""
+        link = FakeLink()
+        self.assertIn("解锁已回读确认", install.unlock(link)[-1])
+        self.assertEqual((link.memory[service.CABLE_ADDR], service.CABLE_ADDR in dict(link.writes)), (0x8127, False))
+        self.assertIn("USB 线：接着，正常", install.report(install.inspect(link)))
+        link.memory[service.CABLE_ADDR] = 0x8027
+        self.assertIn("USB 线：相机说没有接，也不影响更新", install.report(install.inspect(link)))
+
+    def test_the_camera_keeps_the_cable_bit_itself(self):
+        """原厂的真实代码：线插着，清掉的这一位在界面任务下一次收到消息时又写回来；拔了线，它自己清。这当中不碰解锁写的那几处，拔了线“固件更新”就能选。"""
+        live, used, item, entry = 0x08CA9654, *map(stock.low, (service.CABLE_ADDR, service.ADDR_MENU_STATE, service.ADDR_MENU_INSN))
+        for pulled, before, after in ((False, 0x27, 0x127), (True, 0x127, 0x27)):
+            cam, touched = S5(), []
+            cam.uc.mem_map(0x7C015000, 0x1000)
+            cam.uc.mem_write(0x7C0151F4, b"\xff" * 16)                                       # 原厂的各个分区都载入了
+            cam.answers |= dict.fromkeys((0x068118FC, 0x07311604), 0)                         # 叫 USB 那边停下：系统调用
+            for at in (0x06820ECC, 0x066A2904, 0x06693A5E, 0x0684D490):                       # 已经写好，后面是刷新屏幕，到此为止
+                cam.answers[at] = lambda _: cam.power_cut()
+            cam.w32(live, 0x27 if pulled else 0x127)                                          # 线现在插着没有
+            cam.w32(used, before)
+            for at, value in ((0x08AA1110, 1), (0x08AA1120, 0), (0x08AA6C98, 2)):             # 平常开着机；USB 连着
+                cam.w32(at, value)
+            ours = [at + alias for at in map(stock.low, service.WRITABLE_ADDRESSES) for alias in (0, 1 << 31)]
+            cam.on_write([(at, at + 2) for at in ours], lambda *a: touched.append(a))
+            for kind in range(4):                                                             # 插着线时原厂还看这个字节，拔了就不看
+                cam.w8(0x08AA0F99, kind)
+                for insn, choose in ((0x2102, pulled or kind > 1), (0x2104, True)):           # 原来的指令；解锁以后的
+                    cam.w32(used, 0x27 if pulled else 0x127)
+                    cam.w16(entry, insn)
+                    cam.uc.ctl_flush_tb()
+                    cam.call(0x066924F2)
+                    self.assertEqual(cam.r8(item), 4 if choose else 2, (pulled, kind, hex(insn)))
+            self.assertTrue(touched)
+            touched.clear()
+            cam.w8(0x08AA0F99, 2)                                                             # 真机上读到的
+            cam.w32(used, before)
+            with self.assertRaises(PowerCut):
+                cam.call(0x06646122)
+            self.assertEqual((cam.r32(used), touched), (after, []))
 
     def test_bad_anchor_or_active_wireless_never_writes(self):
         bad_anchor = FakeLink()
@@ -257,6 +300,18 @@ class Unlock(unittest.TestCase):
         self.assertIn("解锁写入中断", str(caught.exception))
         self.assertIn("取出电池", str(caught.exception))
         self.assertTrue(link.writes)
+
+    def test_it_names_what_did_not_stay(self):
+        """写好、回读过，最后再看一遍时又变了：说出是哪几处。撤回时先拔线，再取电池。"""
+        link, look = FakeLink(), install.inspect
+
+        def later(link):
+            if link.writes:
+                link.memory.update({0x88CC1DA0: 0xC301, service.ADDR_VER_SKIP: 0})
+            return look(link)
+        with mock.patch.object(install, "inspect", later), self.assertRaisesRegex(
+                install.SetupError, "又变了：全局更新锁定标志 @0x88cc1da0=0x0001；版本跳过=0x0000。不要执行版本更新。先拔下 USB 线，再关机，取出电池"):
+            install.unlock(link)
 
     def test_stopped_half_way(self):
         """按了 Ctrl-C：相机的内存可能已经改了一部分，要说的和出错时一样。"""
@@ -405,6 +460,8 @@ class CliFlow(unittest.TestCase):
         for args in ([], ["--apply"]):
             code, output = self.call(fake, args, lambda: {})
             self.assertEqual((code, len(fake.writes), "固件更新" in output, "开始写入" in output, "./s5 unlock --apply" in output), (0, writes, True, False, False), output)
+            with self.assertRaisesRegex(install.SetupError, "没有凭据"):                       # 关过机、换过卡再来的，也要先核对安装卡
+                self.call(fake, args, mock.Mock(side_effect=install.SetupError("没有凭据")))
 
     def test_a_compatible_base_does_not_need_unlock(self):
         fake = FakeLink()
@@ -471,6 +528,63 @@ class RescueCard(unittest.TestCase):
         for text in (lines[-1], guide):
             self.assertIn("转到自拍", text)
             self.assertIn("▶ 和 AF-ON", text)
+            for words in ("充满", "没有进度条", "先把开关拨到 ON", "再装上电池", "两盏灯一起快闪六下", "只能送修"):
+                self.assertIn(words, text)
+
+    def test_a_file_the_camera_prefers_is_refused(self):
+        (self.volume / rescue.RIVAL).write_bytes(b"?")
+        with self.assertRaisesRegex(rescue.RescueError, "MC801e.upd，什么也没有写.*删掉"):
+            rescue.write_rescue_card(self.volume, self.official, expected_sha256=self.digest, expected_size=len(self.official.read_bytes()))
+        self.assertEqual(((self.volume / "MC801.upd").exists(), self.disk_calls), (False, []))
+
+    def test_which_file_the_camera_takes(self):
+        """原厂救砖的真实代码：两种名字都有时，用哪个、怎样写；那样写收不收官方的 V2.90；什么时候才看卡槽 2。"""
+        ours, rival = rf"a:\{card.RESCUE_FILE}", rf"a:\{rescue.RIVAL}"
+        other = ours.replace("a:", "b:")
+        self.assertEqual(self.rescued({ours})[0], (ours, 2))
+        self.assertEqual(self.rescued({ours, rival})[0], (rival, 3))
+        self.assertEqual(self.rescued({other}, slot1=False)[0], (other, 2), "读不到卡槽 1 的卡，才看卡槽 2")
+        self.assertEqual([self.rescued({other}), self.rescued(set())], [[], []], "没有找到，灯一下都不闪。卡槽 1 里是别的卡，就不看卡槽 2")
+        with base.OFFICIAL.open("rb") as f:
+            head = f.read(0x400)
+        self.assertEqual([self.accepted(head, way) for way in (2, 3)], [True, False])
+
+    def test_what_it_looks_like(self):
+        """没有写成时，两盏灯一起闪六下，每次 0.2 秒。写的时候别的任务都停着，没有谁去画屏幕。工具说的要一样。"""
+        log = self.rescued({f"a:\\{card.RESCUE_FILE}"}, result=0x80000064)
+        self.assertEqual(log[4:-2], [(3, 1), (1, 1), 200, (3, 0), (1, 0), 200] * 6)
+        said = rescue.write_rescue_card(self.volume, self.official, expected_sha256=self.digest, expected_size=len(self.official.read_bytes()))[-1]
+        for text in ("没有进度条", "慢慢地闪", "两盏灯一起快闪六下"):
+            self.assertIn(text, said)
+
+    def rescued(self, files, result=0, slot1=True) -> list:
+        """原厂的救砖过程，写固件那一步由这里代替，结果是 result。返回依次做了什么：（写哪个文件，怎样写）、（哪盏灯，怎样亮）、等几毫秒。"""
+        cam, log, clock, stopped = S5(), [], [0], []
+
+        def tick(_):
+            clock[0] -= 0x800
+            return clock[0]
+        cam.answers |= dict.fromkeys((0x0654911C, 0x063E5F46, 0x065D40BC), 0)                   # 放开别的任务；给卡通电；卸下
+        cam.answers |= {0x06535968: lambda a: stopped.append(a[0]) or 0, 0x067FF130: self.who(cam), 0x067076D4: tick,
+                        0x065D4084: lambda a: 0 if a[1] or slot1 else -1, 0x065C6C68: lambda a: int(cam.text(a[0]) in files),
+                        0x066C23E8: lambda a: log.append(a[0]) or 0, 0x068604FE: lambda a: log.append((a[0], a[1])) or 0,
+                        0x0686749E: lambda a: log.append((cam.text(cam.r32(a[0])), cam.r32(a[0] + 8))) or result}
+        cam.call(0x063CA7A6)
+        self.assertEqual((len(stopped), cam.calls), (286, []))
+        return log
+
+    def accepted(self, head, way) -> bool:
+        """这样写的时候，原厂收不收开头是这样的文件。"""
+        cam, file, how = S5(), 0x0C400000, 0x0C401000
+        cam.answers[0x067FF130] = self.who(cam)
+        cam.write(file, head)
+        cam.w32(how + 8, way)
+        return cam.call(0x06867CC4, file, how, 0) == 0
+
+    @staticmethod
+    def who(cam):
+        """这台相机是什么型号：原厂从闪存里读。"""
+        return lambda a: cam.write(a[0] + 0x20, b"MC801\0") or 0
 
     def power_on(self, volts, keys, card=True):
         """这样拨、这样按，开机时走哪条路；照常开机为 None。"""

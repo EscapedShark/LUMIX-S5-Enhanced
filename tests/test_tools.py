@@ -135,7 +135,7 @@ class Report(unittest.TestCase):
 
     def test_it_never_got_as_far_as_an_error(self):
         """载入到一半用开关关了机，加载器来不及记下错误，取电池以前也不会再来：进不了菜单，最常见的就是这一种，要说得出来。"""
-        self.assertRegex(usb.report(Camera().read), "^程序没有载入：取过电池以后，还没有插着卡按过键")
+        self.assertRegex(usb.report(Camera().read), "^程序没有载入：取过电池，或者关机放了半天以上，之后还没有插着卡按过键")
         for nth, missed in itertools.product(range(3), (False, True)):
             c, reads = Camera(with_program=False), []
             if missed:                                  # 更早那一次，卡上还没有程序：记下的是那时的错误
@@ -168,7 +168,14 @@ class Report(unittest.TestCase):
             if size:
                 c.w32(layout.DIAG_AT + 4, size)
             with mock.patch.object(build, "build_id", lambda: "9.9"):
-                self.assertRegex(usb.report(c.read), rf"不是同一版，.*\n刚换过程序的话，先看两样：取过电池没有（取出约 10 秒再装上），卡槽 {'AB'.index(slot) + 1} 那张卡换了没有\n")
+                self.assertRegex(usb.report(c.read), rf"不是同一版，.*\n刚换过程序的话，先看两样：取过电池没有（先拔下 USB 线，取出约 10 秒再装上），卡槽 {'AB'.index(slot) + 1} 那张卡换了没有\n")
+
+    def test_which_groups_are_on(self):
+        """哪一位是哪一组，每一版不一样：不是同一版，就只说几组。"""
+        c = camera({"card.fast_playback": 1, "card.format_guard": 1})
+        self.assertIn("已生效的改动组，每位一组：card_remount、card_guard\n", usb.report(c.read))
+        with mock.patch.object(build, "build_id", lambda: "9.9"):
+            self.assertIn("已生效的改动组，每位一组：2 组，不是同一版，认不出是哪几组\n", usb.report(c.read))
 
 
 class Jpeg(unittest.TestCase):

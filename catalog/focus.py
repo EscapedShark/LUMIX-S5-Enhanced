@@ -28,6 +28,6 @@ FOCUS_LOG = Setting("focus.log", T("对焦记录（测试用）", "Focus log (te
       "For testing Face follow. Keeps a record of the focus of every video frame in memory, not on the card. Normally leave it off."),
     T("只记录，不动镜头：人脸追焦关着时，记的就是原厂自己的对焦。",
       "It only records and never moves the lens. With Face follow off, it records the factory focus."),
-    T("24p 能放最后 80 秒，全画幅 4K 以上 160 秒。关机以后还在，取出电池就没有了，请先接电脑读出来。",
-      "Holds the last 80 seconds at 24p, 160 in full-frame 4K or larger. Turning the camera off keeps it, taking the battery out erases it, so read it out over USB first.")),
+    T("24p 能放最后 80 秒，全画幅 4K 以上 160 秒。关机后能留约 12 小时，取出电池就没有了，请先接电脑读出来。",
+      "Holds the last 80 seconds at 24p, 160 in full-frame 4K or larger. Read it out over USB first: it is lost without the battery, or after about 12 hours off.")),
     needs={ANY: ("face_follow", "focus_log")})

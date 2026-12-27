@@ -6,7 +6,7 @@ import struct
 import catalog
 from catalog.model import Word
 from tools import font, layout
-from tests.camera import ALIAS, DOWN, IMG, NEXT, OK, RIGHT, Camera, info
+from tests.camera import ALIAS, BITS, DOWN, IMG, INFO, NEXT, OK, RIGHT, Camera, info
 
 INDEX = {s.key: i for i, s in enumerate(catalog.SETTINGS)}
 PAGES = [p.title for p in catalog.PAGES]
@@ -27,6 +27,23 @@ def camera(values=None, prepare=None, files=None, **kw) -> Camera:
     if prepare:
         prepare(c)
     return c.load()
+
+
+def let_go(c: Camera, ms=2000, drawing=True) -> Camera:
+    """DISP 已经按着，再过 ms 毫秒松开。drawing：这期间原厂一直在重画，每次重画都会经过我们。"""
+    for _ in range(ms // 100):
+        c.tick(100)
+        if drawing:
+            c.stock_frame()
+    c.raw(up=BITS[INFO])
+    return c
+
+
+def hold_disp(c: Camera, ms=2000, drawing=True) -> Camera:
+    """关机，按住 DISP 再开，过 ms 毫秒松开。"""
+    c.restart()
+    c.raw(down=BITS[INFO])
+    return let_go(c, ms, drawing)
 
 
 def settings(c: Camera) -> dict:
@@ -103,6 +120,13 @@ def boxes(c: Camera) -> list[tuple[int, int, int, int]]:
 
 
 def texts(c: Camera) -> list[str]: return [text for text, *_ in drawn(c)]
+
+
+def halved(px: bytes, width: int) -> bytes:
+    """一幅 RGB565 的画面，每两行平均成一行：红、绿、蓝各算各的，除不尽的舍去。"""
+    keep = int.from_bytes(b"\xde\xf7" * width, "little")        # 去掉每个颜色的最低位，除以 2 时才不会串到旁边
+    rows = [int.from_bytes(px[i:i + 2 * width], "little") for i in range(0, len(px), 2 * width)]
+    return b"".join(((a & b) + ((a ^ b) & keep) // 2).to_bytes(2 * width, "little") for a, b in zip(rows[::2], rows[1::2]))
 
 
 def row_of(key: str) -> tuple[int, int]:

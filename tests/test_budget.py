@@ -72,8 +72,8 @@ class Budget(Limited):
         c = camera(BUSY)
         c.stock_frame()
         self.within(220, c, c.stock_frame)
-        self.within(120, c, lambda: c.raw(down=1))
-        self.within(280, c, lambda: c.raw(up=1))
+        self.within(140, c, lambda: c.raw(down=1))
+        self.within(300, c, lambda: c.raw(up=1))
         c.tick(1500)
         self.within(10_800, c, lambda: c.raw(up=1))     # 每秒至多一次的对账
 
@@ -86,13 +86,23 @@ class Budget(Limited):
         self.within(780_000, c, c.key, NEXT)
         self.within(6_000_000, c, c.key, INFO)          # 说明里的生字最多
         self.within(1_160_000, c, c.key, INFO)
-        self.within(20_000, c, c.run, 1000)             # 菜单开着、没有操作
+        self.within(22_000, c, c.run, 1000)             # 菜单开着、没有操作
         self.within(1_300, c, c.key, BACK)
         self.within(47_000, c, c.live_view)             # 对账并保存，卡上原来的文件只有三行。写的文件里列着全部 LUT，多一个约 230 条
         self.within(1_130_000, c, c.open_menu)          # 字都解好了
         self.within(2_220_000, c, c.key, INFO)
         c.key(INFO), c.key(RIGHT), c.run(1000), c.key(BACK)
         self.within(76_000, c, c.live_view)             # 平时的对账并保存：写以前先看卡上哪份完整，要读完上次写的那份
+
+    def test_menu_in_the_fast_finder(self):
+        """取景器每秒 120 帧：画好以后还要把每两行平均成一行，整屏的约多一倍，挪一下光标多三分之一。字都解好以后再数。"""
+        c = camera(BUSY, lambda c: c.switch(2, 120)).open_menu()
+        for key in (DOWN, INFO, INFO, BACK):
+            c.key(key)
+        self.within(3_600_000, c, c.open_menu)
+        self.within(340_000, c, c.key, DOWN)
+        self.within(2_050_000, c, c.key, INFO)
+        self.within(2_350_000, c, c.key, INFO)
 
     def test_recording_hooks(self):
         """录制时每帧都有人来问画面尺寸，三处合计。录的不是我们加的规格时几乎不花时间。"""
@@ -124,7 +134,7 @@ class Budget(Limited):
 
     def test_interrupts_are_never_off_for_long(self):
         """关着中断时，这个核心上别的任务全停着。"""
-        c = Camera({layout.SETTINGS_FILE: settings_file({s.key: len(s.values) - 1 for s in catalog.SETTINGS})})
+        c = Camera({layout.SETTINGS_FILE: settings_file({**{s.key: len(s.values) - 1 for s in catalog.SETTINGS}, "color.lut": catalog.LUTS[0].number})})
         self.assertLessEqual(masked(c, c.load), 400)
         c = camera({}).open_menu()                          # 先开一次，把字解好：解字不关中断，一条条数却很慢
         c.key(BACK)

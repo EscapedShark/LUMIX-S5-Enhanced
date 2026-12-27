@@ -14,9 +14,10 @@ static Settings g_applied;  /* 已经生效的设置 */
 
 uint8_t feature_value(uint8_t setting) { return g_applied.v[setting]; }
 
-/* 某个设置（或全部设置）按当前取值需要哪些改动组。 */
+/* 某个设置（或全部设置）按当前取值需要哪些改动组。按住 DISP 开的机，一组都不要。 */
 static uint64_t wanted(uint8_t setting) {
     uint64_t want = 0;
+    if (keep.plain) return 0;
     for (const Want *w = k_wants; w < k_wants + k_want_count; ++w)
         if ((setting == EVERY || w->setting == setting) && (w->values >> min32(keep.settings.v[w->setting], 31) & 1u)) want |= 1ull << w->group;
     return want;
@@ -36,7 +37,7 @@ void features_apply(void) {
     hold |= video_hold(want);
     changed |= patch_sync(want, VIEW_GROUPS | hold);
     g_held = (want ^ patch_on()) & hold;
-    g_applied = keep.settings; /* 最后才换：钩子装齐了，才轮到它们看新的取值 */
+    g_applied = keep.plain ? (Settings){ { 0 } } : keep.settings; /* 最后才换：钩子装齐了，才轮到它们看新的取值 */
     video_changed(changed);
     view_changed(changed);
     COUNT_UP(applies);
@@ -54,10 +55,10 @@ void features_settle(void) {
     view_refresh();
 }
 
-/* 语言和颜色是画菜单时现看的，马上就变；开关关着时，选哪个 LUT 都一样；改了又改回来的也不用等。 */
+/* 语言和颜色是画菜单时现看的，马上就变；开关关着时，选哪个 LUT 都一样；改了又改回来的也不用等。按住 DISP 开的机，录完也不生效。 */
 bool features_waiting(void) {
     const uint8_t *now = keep.settings.v, *was = g_applied.v;
-    for (uint32_t i = 0; keep.apply_later && i < SETTING_COUNT; ++i) {
+    for (uint32_t i = 0; keep.apply_later && !keep.plain && i < SETTING_COUNT; ++i) {
         bool aside = i == S_UI_LANGUAGE || i == S_UI_THEME || (!now[S_COLOR_ON] && (i == S_COLOR_LUT || i == S_COLOR_STRENGTH));
         if (now[i] != was[i] && !aside) return true;
     }

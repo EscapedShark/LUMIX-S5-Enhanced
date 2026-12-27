@@ -20,21 +20,25 @@ OK, REFUSED, WRONG, BUSY = 0x2001, 0x2002, 0x201D, 0x2019
 NAMES = {0: 0x06, 1: 0x08, 2: 0x09, 3: 0x0B, 6: 0x0D, 14: 0x11, 15: 0x12, 16: 0x13, 17: 0x14, 18: 0x15}      # 对焦区域：联机时的编号 -> 相机里的编号
 ASPECTS = {"3:2": (0x200, 0, 14, 320, 212), "16:9": (0x300, 0, 30, 320, 180), "1:1": (0x400, 40, 0, 240, 240), "4:3": (0x100, 0, 0, 320, 240)}      # 编号；画面在相机 320×240 的坐标里占哪一块
 SINGLE, CONTINUOUS, FLEXIBLE, MANUAL = 4, 5, 6, 3
-ROLLING = 0x08CC18D8                        # 正在录像
+STATE = 0x12000013                          # 问在不在录像
+ROLLING, BUSY_NOW, REDUCING = 0x08CC18D8, 0x08AA6DBC, 0x08CC1E3E      # 正在录像；上一次对焦、拍照还没有完；在做长曝光降噪
+LIVE, MENU, QUICK, PLAYING, PLAYBACK = 0x1001, 0x2001, 0x1021, 0x3003, 0x3001     # 相机屏幕上是哪个画面：取景、菜单、一个快捷设置、回放的两种
 
 usb = functools.lru_cache(maxsize=1)(lambda: base.part(9))
 
 
 class S5(Camera):
-    """开着机、装着镜头、停在取景、接着电脑的相机。"""
+    """开着机、装着镜头、停在取景、接着电脑的相机。linked=False：没有联机那一层，只有主程序。解出那一层的工具只能在 Apple 芯片的 Mac 上跑，用不到它的测试不该靠它。"""
 
-    def __init__(self, area=6, mode=CONTINUOUS, movie=False, rolling=False, aspect="3:2", dial=None):
+    def __init__(self, area=6, mode=CONTINUOUS, movie=False, rolling=False, aspect="3:2", dial=None, linked=True):
         super().__init__(with_program=False)
-        self.write(USB, usb())
+        layer = usb() if linked else b""
+        self.write(USB, layer)
         for at in range(0x062800FC, 0x0628013C, 16):                                # 原厂开机时搬初值的表
             src, dst, size, _ = struct.unpack("<4I", self.read(at, 16))
             self.write(dst, self.read(src, size))
-        self.real = [(USB, USB + len(usb())), (0x0782B000, 0x0782D000), (stock.BASE, 0x07267000), (0x0731186C, 0x07311870), (0x07311CF0, 0x07311D00)]
+        self._power_on(1, self.now)                                                 # 时钟和按键任务已经走了一会儿
+        self.real = [(USB, USB + len(layer)), (0x0782B000, 0x0782D000), (stock.BASE, 0x07267000), (0x0731186C, 0x07311870), (0x07311CF0, 0x07311D00)]
         for at in (0x066C261C, 0x0782BD38, 0x066C2238):
             self.answers[at] = lambda a: self.write(a[0], bytes(a[1])) or a[0]      # 清零和复制用了 NEON，模拟器里没有开
         for at in (0x066C259C, 0x066C22B4):
@@ -45,7 +49,7 @@ class S5(Camera):
         self.answers[0x06644EFE] = self.start_focus
         self.answers[0x066435A0] = lambda a: self.pressed.append(tuple(a[:2])) or 0             # 按下、松开机身上的一个键
         self.answers[0x066C192A] = lambda a: self.timers.append(tuple(a[:2])) or 0              # 过多久以后做一件事
-        self.focused, self.pressed, self.timers, self.changing, self.focusing, self.starting, self.copied = [], [], [], 0, 0, 0, 0.0
+        self.focused, self.pressed, self.timers, self.heard, self.changing, self.focusing, self.starting, self.copied = [], [], [], [], 0, 0, 0, 0.0
         for at in (0x08CC57B8, 0x08CC1854):
             self.w8(at, NAMES[area])
         for at in (0x08CC84DD, 0x08CC5E1B):
@@ -64,6 +68,7 @@ class S5(Camera):
             self.w32(0x08CA8078 + off, value)
         for at in (0x08CC54C8, 0x08CC54D0):
             self.w16(at, 50)                                                                    # 对焦框现在的大小；上次触摸时的大小
+        self.show(LIVE)
 
     def hand_over(self, _):
         """联机层把活交给界面任务，等它做完。这里没有别的任务，就地做。"""
@@ -76,6 +81,11 @@ class S5(Camera):
         self.uc.reg_write(UC_ARM_REG_R0, 1)
         self.uc.reg_write(UC_ARM_REG_PC, 0x06644EFC | 1)
         return "jump"
+
+    def show(self, screen):
+        """相机的屏幕换成这个画面。界面任务马上又抄了一份给联机层看。"""
+        self.w16(VAR["gui_screen"], screen)
+        self.copied = 0.0
 
     def area(self) -> tuple:
         return self.r8(0x08CC57B8), self.r8(0x08CC1854)
@@ -104,9 +114,28 @@ class S5(Camera):
         return self.read(out + 12, 180) + jpeg
 
     # ---- 联机的命令 ----
+    def publish(self, copy):
+        """界面任务隔 0.1 秒把设置、在不在录像各抄一份，给联机层看（0x065581A0）。什么时候抄由这里管，抄成什么样都是原厂程序。"""
+        if time.monotonic() - self.copied > 0.1:
+            self.write(copy, bytes(0x80))
+            self.call(0x065562F2, copy)
+            self.call(0x06557EE4)
+            self.copied = time.monotonic()
+
+    def state(self) -> tuple[int, bytes]:
+        """联机层回答在不在录像，从收到命令到排好回答都是原厂程序，只差送上 USB。"""
+        got, room = 0x0C2232C0, 0x0C310000                                                      # 收到的命令记在哪里；回答排在哪里
+        self.w32(0x0C12711C, 1)                                                                 # 会话开着
+        self.w16(got + 6, 0x9414)
+        self.w32(got + 8, 1)                                                                    # 第几条命令
+        self.w32(got + 12, STATE)
+        ok = self.call(0x07F7CC6E, room)
+        return self.r16(got + 0x26), self.read(room + 12, self.r32(room) - 12) if ok else b""
+
     def answer(self, code, item, data) -> tuple[int, bytes]:
         """相机收到一条命令，返回应答码和数据。只管取景和会话的几条由这里回答，其余都是原厂程序。"""
         room, out, size, copy = 0x0C300000, 0x0C301000, 0x0C302000, 0x0C303000
+        self.heard.append(item or code)
         if self.starting:                                                                       # 按下录像键以后，再来几条命令才真的录起来
             self.starting -= 1
             self.w8(ROLLING, not self.starting)
@@ -114,11 +143,9 @@ class S5(Camera):
             self.w32(0x08AA1124, 0x10 if self.changing else 0xFF)
             self.changing = max(0, self.changing - 1)
         self.write(room, data + bytes(16))
+        if code == 0x9402 or item == STATE:
+            self.publish(copy)
         if code == 0x9402:
-            if time.monotonic() - self.copied > 0.1:                                            # 界面任务隔这么久，才把设置抄一份给联机层看
-                self.write(copy, bytes(0x80))
-                self.call(0x065562F2, copy)
-                self.copied = time.monotonic()
             self.write(room, bytes(0x700))
             ok = self.call(0x07F5992C, item, room) and self.call(0x07F5D6FA, item, room, out, size)
             return (OK, self.read(out, self.r32(size))) if ok else (REFUSED, b"")
@@ -127,19 +154,19 @@ class S5(Camera):
         if code == 0x9404:
             return self.call(0x07F606CE, item, 0, 0), b""
         if code == 0x9405:
-            self.w8(0x08AA6DBC, self.focusing > 0)                                              # 上一次对焦还没有完
+            self.w8(BUSY_NOW, self.focusing > 0)                                                # 上一次对焦还没有完
             self.focusing = max(0, self.focusing - 1)
             return OK if self.call(0x07F6070A, item, 0, 0) else REFUSED, b""
         if code == 0x940C:
             return OK if self.call(0x07F60BF0, item, 0) else REFUSED, b""
         if code == 0x9416:
             return OK if self.call(0x07F613EA, room, out) else WRONG, b""
-        if code == 0x9414 and item == 0x12000013:
-            return OK, struct.pack("<IIH", item, 2, self.r8(ROLLING))
+        if code == 0x9414 and item == STATE:
+            return self.state()
         return (OK, self.frame(b"\xff\xd8\xff\xdb")) if code == 0x9706 else (OK if code in (0x9102, 0x9103, 0x9412) else REFUSED, b"")
 
     def use(self, *steps) -> str:
-        """接上 App。它每取一帧画面，用户就做下一步，每一步做完时的样子记在 seen 里；最后关掉 App。返回它说的话。"""
+        """接上 App。它每取一帧画面，用户就做下一步，每一步做完时的样子记在 seen 里；最后关掉 App。返回它说的话。一步是函数的，是在相机上做的。"""
         app = subprocess.Popen([str(monitor.checks()), "firmware"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         said, todo, self.seen = [], [*steps, "end"], []
         with app:
@@ -153,6 +180,8 @@ class S5(Camera):
                 step = todo.pop(0) if todo and reply.endswith(b"\xff\xd8\xff\xdb") else ""
                 if step and len(todo) < len(steps):
                     self.seen.append((self.area(), self.spot()))
+                if callable(step):
+                    step = step() or ""
                 app.stdin.write(f"{code} {base64.b64encode(reply).decode() or '-'} {step}\n")
                 app.stdin.flush()
         assert app.returncode == 0, said
@@ -283,6 +312,32 @@ class Record(unittest.TestCase):
         self.assertEqual((cam.answer(0x940C, self.START, b"")[0], cam.pressed, cam.r8(ROLLING)), (REFUSED, [], 1))
         cam = self.camera(late=9)
         self.assertEqual(([cam.answer(0x940C, self.START, b"")[0] for _ in range(2)], cam.pressed), ([OK, OK], [self.KEY] * 2))
+
+    def test_every_answer_about_recording(self):
+        """相机说的不只是在录、没有在录。屏幕上是哪个画面、几样标志由这里摆好，算出是哪一种、抄给联机层、换成给手机的数，都是原厂程序。3 看不出来，App 就不说。"""
+        for name, value, screen, *flags in (
+                ("取景", 0, LIVE), ("在录", 1, LIVE, ROLLING), ("回放", 2, PLAYING), ("回放", 4, PLAYBACK), ("降噪", 5, LIVE, REDUCING), ("菜单", 3, MENU),
+                ("录着，打开快捷设置", 3, QUICK, ROLLING), ("正在对焦", 3, LIVE, BUSY_NOW), ("录着，正在对焦", 3, LIVE, ROLLING, BUSY_NOW)):
+            with self.subTest(name, value=value):
+                cam = S5(movie=True, aspect="16:9")
+                cam.show(screen)
+                for at in flags:
+                    cam.w8(at, 1)
+                self.assertEqual(cam.answer(0x9414, STATE, b""), (OK, struct.pack("<IIH", STATE, 2, value)))
+                self.assertEqual(self.news(cam.use("wait")), {1: ["rolling"], 3: []}.get(value, ["recording(false)"]))
+
+    def test_stopping_while_a_setting_is_open(self):
+        """录着时在机身上打开快捷设置，看不出在不在录。手机上按停止，问一次就停，不等看清楚；关掉以后，还是没有在录。"""
+        cam = self.camera(rolling=True)
+        said = cam.use("wait", lambda: cam.show(QUICK), "stop", "wait", lambda: cam.show(LIVE), "wait")
+        self.assertEqual((self.news(said), cam.stopped, cam.r8(ROLLING)), (["rolling", "recording(false)"], 1, 0))
+        before = cam.heard[:cam.heard.index(self.STOP)]
+        self.assertEqual(before[-2:], [0x9706, STATE])
+
+    @staticmethod
+    def news(said) -> list:
+        """App 说过的话里，告诉界面的那几句。"""
+        return [line.removeprefix("news ") for line in said.splitlines() if line.startswith("news ")]
 
     def test_when_the_body_was_first_or_it_cannot(self):
         cam = self.camera(rolling=True)                                             # 机身上已经在录了，手机上才按：什么都不用发

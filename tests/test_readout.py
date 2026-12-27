@@ -83,6 +83,17 @@ class Readout(unittest.TestCase):
             c = camera({}, prepare=lambda c: c.w16(0x06825ABE, word))
             self.assertEqual(self.written(c, 0xED), IN_FILE[rate])
 
+    def test_exactly_24_frames_has_a_timing_that_nothing_leads_to(self):
+        """24.00p 的几种：传感器每秒读 24.00 次的时序原厂有，照尺寸和帧率却找不到它，落到拍照取景的那一种。所以只在菜单里放行不够。"""
+        self.assertIn([1, 2400, 0x06FB6758], [words(0x06FC0248 + 12 * k, 3) for k in range(71)])
+        for quality in (0xEE, 0xF2, 0x9A, 0xAB, 0xAC, 0xBB, 0xD3, 0xD4):
+            _, size, rate = FORMATS[quality]
+            with self.subTest(f"{quality:#x}"):
+                self.assertEqual(FPS[rate], 24)
+                s = Sensor({}, size, rate)
+                found = [(s.c.call(0x0649E09A, mode, OUT), s.c.read(OUT, 0x30))[1] for mode in (s.mode, 0x10000)]     # 0x10000 是拍照取景
+                self.assertEqual(*found)
+
     def test_an_old_choice_is_replaced(self):
         """旧版列出过整数 24 帧和 ALL-I 的规格。相机里还留着这个选择的话，原厂会换成别的；换成的那种没有读法，Follower 会报错。"""
         for values in (EVERYTHING, {"video.menu": 3}, {}):

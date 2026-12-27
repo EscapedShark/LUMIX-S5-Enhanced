@@ -12,11 +12,13 @@ typedef struct {
     uint8_t whole;                      /* 打开的都生效了 */
     uint8_t lut_idle;                   /* 画面上没有套 LUT，是为什么 */
     uint8_t lut_always_full;            /* LUT 强度不起作用 */
+    uint8_t plain;                      /* 按住 DISP 开的机，这一次一项都不打开 */
     uint8_t slot;                       /* 程序所在的卡槽，1 或 2 */
+    uint8_t doubled;                    /* 屏幕把每一行重复一次，画面要纵向压一半 */
     Settings settings;
     uint8_t refused[SETTING_COUNT];     /* 这一项打开了，但没能生效 */
 } Scene;
-_Static_assert(sizeof(Scene) == 18 + sizeof(Settings) + SETTING_COUNT, "不能有填充字节");
+_Static_assert(sizeof(Scene) == 20 + sizeof(Settings) + SETTING_COUNT, "不能有填充字节");
 
 /* 在 w x h 的画面里排版，记录到画布。 */
 void menu_draw(const Scene *scene, int32_t w, int32_t h);

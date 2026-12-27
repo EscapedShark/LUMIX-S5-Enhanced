@@ -33,7 +33,8 @@ void ui_close(void);
 void ui_restarted(void);            /* 载入时，以及每次开机 */
 
 bool evf_active(void);              /* 画面在取景器里 */
-/* 界面表面是 1024x768：取景器全部显示，后屏只显示左上角的 960x640。 */
+bool rows_doubled(void);            /* 取景器每秒 120 帧：只显示表面的上半，每一行重复一次 */
+/* 界面表面是 1024x768：取景器全部显示，后屏只显示左上角的 960x640。取景器每秒 120 帧时也照 768 行排版，画好再纵向压一半。 */
 static inline int32_t screen_width(bool evf) { return evf ? 1024 : 960; }
 static inline int32_t screen_height(bool evf) { return evf ? 768 : 640; }
 bool in_live_view(void);            /* 取景画面，没有打开原厂菜单，不在回放 */
@@ -41,7 +42,9 @@ bool in_live_view(void);            /* 取景画面，没有打开原厂菜单�
 /* 底座回调 */
 void ui_on_swap(uint32_t display, uint32_t surface);
 int ui_on_setup_menu(void);
-int ui_on_fn(void);                 /* 按下设为“LUT 选择”的 Fn 键 */
 int ui_on_event(uint32_t event, uint32_t param, uint32_t extra);
 int ui_on_touch(uint16_t *packet);
 void ui_on_raw(uint32_t source, uint32_t *state);
+
+/* 代替原厂打开一项设置的列表那一步，参数见 catalog/stock.py。由补丁表接入。 */
+void ui_on_fn(uint32_t kind, uint32_t item);

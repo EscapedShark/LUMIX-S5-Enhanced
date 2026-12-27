@@ -32,8 +32,8 @@ BASE_REQUIRED_CAPS = 0xF
 READY_FILE = "install-ready.json"
 READY_SCHEMA = 1
 # 有几处改在原厂程序自己的内存里：电源开关不清空它，只有取出电池才会重新载入
-UNDO = ("不要执行版本更新。拔下 USB 线，关机，取出电池约 10 秒再装上：改动写在相机的内存里，只拨电源开关清不干净。"
-        "要再试，从进入服务模式重新开始。")
+UNDO = ("不要执行版本更新。先拔下 USB 线，再关机，取出电池约 10 秒后装上：改动写在相机的内存里，只拨电源开关清不干净；"
+        "有人报告过，线插着时取电池，内存里的也还在。要再试，从进入服务模式重新开始。")
 
 
 class SetupError(CameraError):
@@ -54,15 +54,15 @@ class Check:
     identify: str
     anchors_ok: bool
     anchor_failures: tuple[str, ...]
-    menu_insn: int
     wireless: tuple[str, ...]
     blocking: tuple[str, ...]
-    version_fields: tuple[int, ...]
-    sig_bypass: int
-    ver_skip: int
-    menu_state: int
-    unlocked: bool
+    left: tuple[str, ...]                    # 解锁要写的那几处，还不是要的值的，连同 blocking
+    cable: bool                              # 相机知道 USB 线插着
     base: BaseStatus
+
+    @property
+    def unlocked(self) -> bool:
+        return not self.left
 
 
 def _version_text(value: int) -> str:
@@ -126,29 +126,18 @@ def inspect(link) -> Check:
         if (value & mask) != (target & mask):
             blocking.append(f"{label} @{address:#x}={value & mask:#06x}")
     blocking = tuple(blocking)
-    fields = tuple(link.read16(address) for address in service.VER_FIELDS)
-    sig_bypass = link.read16(service.ADDR_SIG_BYPASS)
-    ver_skip = link.read16(service.ADDR_VER_SKIP)
-    menu_state = link.read16(service.ADDR_MENU_STATE)
-    unlocked = (
-        all(value == TARGET_VERSION for value in fields)
-        and sig_bypass == 1 and ver_skip == 1
-        and not blocking
-        and (menu_state & 0x00FF) == 0x0004
-        and menu_insn == 0x2104
-    )
+    others = [(f"版本字段 @{address:#x}", link.read16(address), TARGET_VERSION) for address in service.VER_FIELDS]
+    others += [("签名校验绕过", link.read16(service.ADDR_SIG_BYPASS), 1), ("版本跳过", link.read16(service.ADDR_VER_SKIP), 1),
+               ("更新菜单状态", link.read16(service.ADDR_MENU_STATE) & 0x00FF, 0x0004), ("更新菜单入口", menu_insn, 0x2104)]
+    left = (*blocking, *(f"{name}={value:#06x}" for name, value, wanted in others if value != wanted))
     return Check(
         identify=identify or "未读到机型名",
         anchors_ok=not anchor_failures,
         anchor_failures=tuple(anchor_failures),
-        menu_insn=menu_insn,
         wireless=wireless,
         blocking=blocking,
-        version_fields=fields,
-        sig_bypass=sig_bypass,
-        ver_skip=ver_skip,
-        menu_state=menu_state,
-        unlocked=unlocked,
+        left=left,
+        cable=bool(link.read16(service.CABLE_ADDR) & service.CABLE_MASK),
         base=read_base(link),
     )
 
@@ -161,6 +150,7 @@ def report(check: Check) -> str:
         f"底座：{check.base.summary}",
         "无线安全门：" + ("安全（Wi-Fi、蓝牙已关闭）" if not check.wireless else "未关闭：" + "；".join(check.wireless)),
         "更新阻断位：" + ("已清除" if not check.blocking else "仍有：" + "；".join(check.blocking)),
+        "USB 线：" + ("接着，正常，不影响更新" if check.cable else "相机说没有接，也不影响更新"),
         f"临时解锁：{'本次开机已生效' if check.unlocked else '未生效'}",
     ]
     if check.anchor_failures:
@@ -174,7 +164,7 @@ def _require_camera(check: Check) -> None:
     if check.wireless:
         raise SetupError("Wi-Fi 或蓝牙仍在活动，先在相机里关闭它们，没有修改相机。")
     if check.base.kind == "compatible":
-        raise SetupError("这台相机已经装有兼容底座，不需要首次解锁；用 ./s5 card 写新的 S5_MOD.BIN，再取一次电池。")
+        raise SetupError("这台相机已经装有兼容底座，不需要首次解锁；拔下 USB 线，用 ./s5 card 写新的 S5_MOD.BIN，再取一次电池。")
     if check.base.kind != "stock":
         raise SetupError(f"底座状态不明（{check.base.summary}），没有修改相机。")
 
@@ -222,7 +212,7 @@ def unlock(link) -> list[str]:
     if after.base.kind != "stock":
         raise SetupError(f"解锁后底座状态改变。{UNDO}")
     if not after.unlocked:
-        raise SetupError(f"解锁没有完整回读成立。{UNDO}")
+        raise SetupError(f"解锁没有成功，写好以后又变了：{'；'.join(after.left)}。{UNDO}")
     lines.append("解锁已回读确认。不要关机：只拔 USB 线，保持开机，进入“设置 → 版本显示 → 固件更新”（名字也可能是“版本升级”）。")
     return lines
 

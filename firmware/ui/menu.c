@@ -122,6 +122,9 @@ static void draw_status(const Scene *s, int32_t w, uint16_t accent) {
     } else if (s->save_failed == SAVE_OTHER) {
         text = notices[NOTICE_OTHER_FAILED][lang];
         ink = INK_ALERT;
+    } else if (s->plain) {
+        text = pick(lang, "这次开机一项都没打开，下次照旧", "Everything is off until restart");
+        ink = INK_ALERT;
     } else if (s->missing == 1u && s->lut_idle == LUT_GONE) { /* 只是卡上没有那个 LUT，不是哪一组改动出了问题 */
         text = pick(lang, "选的 LUT 不在存储卡上", "Chosen LUT is not on the card");
         ink = INK_ALERT;

@@ -14,17 +14,21 @@ from pathlib import Path
 from unittest import mock
 
 from PIL import Image
-from unicorn import UC_HOOK_MEM_WRITE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
+from unicorn.arm_const import UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2
 
 import catalog
 from tests import camera as model, helpers
-from tests.camera import BACK, DOWN, LEFT, OK, RIGHT, UP, VAR, Camera, info
+from tests.camera import ALIAS, BACK, DOWN, LEFT, OK, RIGHT, SCRATCH, UP, VAR, Camera, info
 from tests.helpers import effect, settings, texts, turn
+from tests.test_tether import ROLLING, S5
 from tools import base, layout, lut, lut_check, stock, thumb, toolchain
 
 STAGE = 0x065251C0
 PHOTO, VIEW = 0, 1
 SITE = 0x06753920, 0x0651E8DA                       # 拍照、取景和录像
+ASKING, OPENING, OPEN, SELECT = 0x066BA308, 0x0663D32A, 0x066BDDF4, 0xE7     # Fn 键：原厂问这一项能不能用时看格调；要打开它的列表时；打开列表的函数；“LUT选择”的编号
+IS_VLOG = 0x066B7BD8, 0x066B9458                    # 原厂判断格调是不是 V-Log 的代码在这一段的末尾，收尾和前面的函数共用
 BUILD = 0x06753570, 0x0651E720                      # 准备全部图像参数的原厂函数
 SIZE, AT = (0x3088, 0x210C), (0x24F0, 0x1570)       # 它们的输出有多长；这一级在哪里
 LOAD = 0x06514888, 0x06514418                       # 把这一级写进寄存器的原厂函数
@@ -406,11 +410,20 @@ class Choose(unittest.TestCase):
     def card(self, *numbers, names=None):
         return {layout.LUT_FILE: lut.card_file([(names[i] if names else f"L{n}", record(n)) for i, n in enumerate(numbers)])}
 
+    def fn(self, c) -> bool:
+        """按一下设为“LUT选择”的 Fn 键。返回原厂的 LUT 列表打开了没有。按键怎样走到这里，见 FnKey。"""
+        before, c.real = c.real, [*c.real, IS_VLOG]
+        c.calls.clear()
+        c.call_site(OPENING, 0x12, SELECT)
+        c.real = before
+        return OPEN in [at for at, *_ in c.calls]
+
     def test_off_means_the_stock_code(self):
-        stock_code = [thumb.encode_branch(at, STAGE, True) for at in SITE]
+        sites = [it for g in catalog.GROUPS if g.name == "lut" for it in g.items]
+        self.assertLess({*SITE, OPENING}, {it.at for it in sites})
         for values in ({}, {"color.on": 0, "color.lut": 5, "color.strength": 1}, {"color.on": 0, "color.lut": CARD}):
             c = camera(values)
-            self.assertEqual([c.r32(at) for at in SITE], stock_code, "开关没有打开，选了哪个都不套")
+            self.assertEqual([c.r32(it.at) for it in sites], [stock.u32(it.at) for it in sites], "开关没有打开，选了哪个都不套，Fn 键也照原厂的")
             self.assertEqual(c.diag("groups_on"), (0, 0))
 
     def test_the_switch_decides_and_the_choice_stays(self):
@@ -620,7 +633,7 @@ class Choose(unittest.TestCase):
 
     def test_opening_the_menu_does_not_change_a_recording(self):
         c = camera({"color.lut": 4})
-        c.loader("ldr_fn_lut_handler")                      # 先暂停，再开始录像
+        self.fn(c)                                          # 先暂停，再开始录像
         c.w8(VAR["recording"], 1)
         c.open_menu()
         self.assertIsNone(self.words(c))
@@ -726,7 +739,7 @@ class Choose(unittest.TestCase):
         """按 Fn 看着原来的颜色时开始录像：这一段录的是原来的颜色，打开菜单要说清楚；录完就恢复，不用关菜单。"""
         c = camera({"color.lut": 4})
         self.build(c, 0)
-        self.assertEqual(c.loader("ldr_fn_lut_handler"), 1)
+        self.assertFalse(self.fn(c))
         c.w8(VAR["recording"], 1)
         turn(c, "color.on", times=0)
         for where in ("", f"{place(4)}    "):
@@ -740,30 +753,33 @@ class Choose(unittest.TestCase):
 
     def test_fn_key_shows_the_original_for_a_while(self):
         c = camera({"color.lut": 4})
-        fn = lambda: c.loader("ldr_fn_lut_handler")
-        self.assertEqual((fn(), self.words(c)), (1, None))
-        self.assertEqual((fn(), self.words(c)), (1, self.expected(4)))
-        fn()
+        self.assertEqual((self.fn(c), self.words(c)), (False, None))
+        self.assertEqual((self.fn(c), self.words(c)), (False, self.expected(4)))
+        self.fn(c)
         c.open_menu()
         self.assertEqual(self.words(c), self.expected(4), "打开菜单就恢复")
-        self.assertEqual(fn(), 0, "菜单开着时不管")
+        self.assertEqual((self.fn(c), self.words(c)), (False, self.expected(4)), "菜单开着时不管")
         c.key(BACK)
         c.live_view()
         c.w8(VAR["recording"], 1)
-        self.assertEqual((fn(), self.words(c)), (1, self.expected(4)), "录像时不切换")
+        self.assertEqual((self.fn(c), self.words(c)), (False, self.expected(4)), "录像时不切换")
         c.w8(VAR["recording"], 0)
-        fn()
+        self.fn(c)
         c.restart()
         c.raw(up=1)
         self.assertEqual(self.words(c), self.expected(4), "关机再开就恢复")
 
     def test_fn_key_belongs_to_the_camera_when_no_lut_is_shown(self):
-        self.assertEqual(camera({}).loader("ldr_fn_lut_handler"), 0)
-        self.assertEqual(camera({"color.lut": CARD}).loader("ldr_fn_lut_handler"), 0)
-        c = camera({"color.lut": 1})
-        for style, taken in ((V_LOG, 0), (0, 1), (0, 0)):
-            self.build(c, style, table=0x17 if taken else 0)
-            self.assertEqual(c.loader("ldr_fn_lut_handler"), 0 if style or taken else 1)
+        """没有我们的 LUT 可切换：V-Log 时由原厂打开它的列表。别的格调原厂走不到这里；万一画面刚好在这一刻变了，也不打开。"""
+        for values, style, table, opens in (({}, V_LOG, 0, True), (ON, V_LOG, 0, True), ({"color.lut": CARD}, V_LOG, 0, True),
+                                            ({"color.lut": 1}, V_LOG, 0, True), ({"color.lut": RESTORE}, V_LOG, 0, False),
+                                            ({"color.lut": 1}, 0, 0x17, False), (ON, 0, 0, False), ({"color.lut": RESTORE}, 0, 0, False)):
+            c = camera(values)
+            c.w8(VAR["photo_style"], style)
+            if values:
+                self.build(c, style, table)
+            self.assertEqual(self.fn(c), opens, (values, style, table))
+            self.assertEqual(c.r8(info()["symbols"]["g_paused"]), int(style == V_LOG and not opens), "只有切换得了的才停下")
 
     def build(self, c, style, table=0):
         """取景准备一次参数；原厂想用第 table 张表。"""
@@ -885,6 +901,207 @@ class Choose(unittest.TestCase):
         self.assertEqual(effect(c), before)
         self.assertEqual(self.words(c), self.expected(CARD, luts=self.luts(3)))
         self.assertEqual(c.diag("lut_card"), 1)
+
+
+class Body(S5):
+    """停在取景画面的相机，装着我们的程序，Fn1 设为“LUT选择”。按键从底座的钩子进去，后面都是真的原厂主程序：挑哪条路、
+    能不能用、打开列表，都由它自己判断。"""
+    FN1, HALF, LIVE, LIST = 0x80000, 0x100, 1, 0x53
+    STATE, LAST, BUTTONS, ITEMS = 0x08A928B4, 0x08CA967C, 0x08CC54EC, 0x08A6C7C4    # 界面停在哪里：LIVE 取景，LIST 一项设置的列表；上一包按键；每个键设成什么；能设的功能
+
+    def __init__(self, values, **kw):
+        super().__init__(linked=False, **kw)
+        self.card["A"] = {layout.PROGRAM_FILE: model.program(), layout.SETTINGS_FILE: helpers.settings_file({**ON, **values})}
+        real, self.real = self.real, []                     # 载入程序的那一次按键，原厂的部分由模型扮演
+        self.load()
+        self.real = real
+        self.uc.reg_write(UC_ARM_REG_C1_C0_2, self.uc.reg_read(UC_ARM_REG_C1_C0_2) | 0xF << 20)     # 原厂的界面代码要用浮点
+        self.uc.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
+        self.uc.mem_map(0x7C015000, 0x1000)                 # 寄存器：各部分启动好了没有，一位一样
+        self.uc.mem_write(0x7C0151F4, b"\xff" * 16)
+        # 桩：记流水账；把这一包按键占的内存还回去；内核上锁、开锁；是不是在中断里，不是
+        self.answers |= dict.fromkeys((0x0675DACE, 0x0670EB14, 0x068F8CB4, 0x068F8D44, 0x068F8DB8, 0x068F8DE4), 0)
+        for at, value in ((self.STATE, self.LIVE), (0x08AA1110, 1), (0x08AA1120, 0)):       # 界面在取景画面；在拍摄，不在回放
+            self.w32(at, value)
+        for at, value in ((0x08AA0C60, 1), (0x08AA0F9B, 0)):                                # 界面已经打开；开机后的头一包按键早就来过了
+            self.w8(at, value)
+        self.stock_screen(0x1001)
+        self.assign(SELECT)
+        self.opened = []
+        self.uc.hook_add(UC_HOOK_CODE, self._event, begin=0x066BEEA6, end=0x066BEEA6)
+        self.uc.ctl_flush_tb()
+        self.kept = bytes(self.ram[:1 << 26]), bytes(self.img)
+
+    def _event(self, u, *_):
+        """界面收到一件事：0x0F000003 是要打开什么，后面跟着从哪里来的、哪一项。"""
+        if u.reg_read(UC_ARM_REG_R0) == 0x0F000003:
+            self.opened.append((u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2)))
+
+    def fresh(self):
+        """回到刚准备好的样子。"""
+        self.ram[:1 << 26], self.img[:] = self.kept
+        return self
+
+    def assign(self, what, button=0): self.w16(self.BUTTONS + 2 * button, what)
+
+    def press(self, down=0, up=0, held=0):
+        """原厂的按键任务送来一包：照上一包（里面还有拨盘停在哪里），只改按着的、刚按下的、刚松开的。held：另外一直按着的。"""
+        packet = bytearray(self.read(self.LAST, 88))
+        struct.pack_into("<4I", packet, 0, held | down, down, 0, up)
+        self.write(SCRATCH + 0xA000, packet)
+        self.loader("ldr_raw_input_hook", 0, SCRATCH + 0xA000)
+
+    def fn(self, held=0) -> tuple:
+        """按一下 Fn1，松开。返回原厂打开了什么、界面停在哪里。"""
+        self.opened.clear()
+        self.press(down=self.FN1, held=held)
+        self.press(up=self.FN1, held=held)
+        return [*self.opened], self.r32(self.STATE)
+
+    def look(self, style, creative=NO_FILTER):
+        """换成这种格调，取景准备一次参数。返回画面上套着的表，没有就是 None。"""
+        for at in (0x08CC185A, VAR["photo_style"]):         # 用户选的；它的基础格调
+            self.w8(at, style)
+        self.write(SETTINGS, frame(VIEW, style, creative))
+        self.write(OUT, bytes(BYTES))
+        self.call_site(SITE[VIEW], SETTINGS, OUT)
+        return struct.unpack(f"<{lut.NODES}I", self.read(OUT + 16, 4 * lut.NODES)) if self.r32(OUT + 12) == 7 else None
+
+
+class FnKey(unittest.TestCase):
+    """Fn 键设为“LUT选择”：按一下不套 LUT，再按恢复。"""
+    NOTHING, LISTED = ([], Body.LIVE), ([(0x12, SELECT)], Body.LIST)       # 没有打开什么，还在取景；原厂打开了自己的 LUT 列表
+    ANY = 1                                                 # 普通的 LUT，RESTORE 是给 V-Log 用的
+
+    @staticmethod
+    def table(number): return record(NUMBERS.index(number)).tables[VIEW].words(0)[1]
+
+    def test_every_style(self):
+        """每种格调连按四次。套得上我们的 LUT：按一次切换一次，原厂的界面一直留在取景画面，不然再按就到不了这里。
+        套不上、没有选、没有打开：V-Log 时由原厂打开它自己的列表，别的格调和原厂一样没有反应。"""
+        for values, fits in (({"color.on": 0, "color.lut": self.ANY}, ()), ({}, ()), ({"color.lut": CARD}, ()),
+                             ({"color.lut": self.ANY}, {*range(0x18)} - {V_LOG, 0x0B, *HLG}), ({"color.lut": RESTORE}, (V_LOG, 0x0B))):
+            c = Body(values)
+            for style in range(0x18):
+                with self.subTest(values=values, style=hex(style)):
+                    ours = self.table(values["color.lut"]) if style in fits else None
+                    self.assertEqual(c.fresh().look(style), ours)
+                    if not ours:
+                        self.assertEqual(c.fn(), self.LISTED if style == V_LOG else self.NOTHING)
+                        self.assertEqual(c.r16(VAR["gui_screen"]), 0x70B0 if style == V_LOG else 0x1001, "列表真的在屏幕上")
+                        self.assertIsNone(c.look(style))
+                        continue
+                    for want in (None, ours, None, ours):
+                        self.assertEqual((c.fn(), c.look(style)), (self.NOTHING, want))
+                    self.assertEqual(c.r16(VAR["gui_screen"]), 0x1001)
+
+    def test_a_filter_takes_the_place_of_the_lut(self):
+        """开着“滤镜效果”时套不上，也就没有东西可切换。"""
+        c = Body({"color.lut": self.ANY})
+        c.look(0, creative=0x0B)
+        self.assertEqual((c.fn(), c.look(0)), (self.NOTHING, self.table(self.ANY)))
+
+    def test_not_while_recording(self):
+        """录像时原厂自己就不理这个键：不切换，也不打开列表。停下的也不恢复，一段录像里不会变。"""
+        for number, movie in ((self.ANY, False), (self.ANY, True), (RESTORE, True)):
+            c = Body({"color.lut": number}, movie=movie)
+            for style in range(0x18):
+                for paused in (False, True):
+                    before = c.fresh().look(style)
+                    if paused and before:
+                        self.assertEqual((c.fn(), c.look(style)), (self.NOTHING, None))
+                        before = None
+                    for at in (ROLLING, VAR["recording"]):          # 原厂的界面看的；我们看的
+                        c.w8(at, 1)
+                    self.assertEqual((c.fn(), c.look(style)), (self.NOTHING, before), (number, movie, hex(style), paused))
+        c = Body({"color.lut": self.ANY})
+        c.w8(VAR["recording"], 1)                                   # 刚开始录，原厂的界面还没有改口
+        self.assertEqual((c.look(0), c.fn(), c.look(0)), (self.table(self.ANY), self.NOTHING, self.table(self.ANY)))
+
+    def test_when_the_camera_does_not_take_the_key(self):
+        """原厂不理它，或者另有用处的时候：我们也不切换，也不打开列表。"""
+        for number, style in ((self.ANY, 0), (RESTORE, V_LOG), (self.ANY, V_LOG)):
+            c = Body({"color.lut": number})
+            for name, at, value in (("正在拍", 0x08AA6DE0, 1), ("拍下的还没有做完", 0x08AA6DE4, 1), ("正在换画面", 0x08AA1124, 0x10), ("在回放", 0x08AA1110, 2),
+                                    ("“HDMI RAW数据输出”开着", 0x08CC59E6, 1)):
+                before = c.fresh().look(style)
+                c.w8(at, value)
+                self.assertEqual((c.fn(), c.look(style)), (self.NOTHING, before), (name, number, style))
+            before = c.fresh().look(style)
+            c.press(down=c.HALF)
+            self.assertEqual((c.fn(held=c.HALF), c.look(style)), (self.NOTHING, before), "半按着快门")
+            c.press(up=c.HALF)
+            self.assertEqual(c.fn(), self.NOTHING if before else self.LISTED, "放开以后就可以了")
+            self.assertIsNone(c.look(style))
+
+    def test_our_menu_keeps_the_key(self):
+        c = Body({"color.lut": self.ANY})
+        c.look(0)
+        real, c.real = c.real, []                           # 菜单怎样画出来不在这里看
+        c.stock_screen(0x2001)
+        self.assertEqual(c.loader("ldr_setup_menu_handler"), 1)
+        c.real = real
+        c.w32(c.STATE, 2)
+        self.assertEqual((c.fn(), c.look(0), c.ui()["view"]), (([], 2), self.table(self.ANY), 1))
+
+    def test_the_touch_buttons(self):
+        """屏幕上的触摸 Fn 键，点下去和按键走同一条路。图标能不能点（4）、灰不灰（2），问的也是同一处。"""
+        for number, style, state, opens in ((self.ANY, 0, 4, self.NOTHING), (RESTORE, V_LOG, 4, self.NOTHING),
+                                            (RESTORE, 0, 2, self.NOTHING), (self.ANY, V_LOG, 4, self.LISTED)):
+            c = Body({"color.lut": number})
+            before = c.look(style)
+            for icon in range(5):
+                with self.subTest(number=number, style=style, icon=icon):
+                    c.fresh().look(style)
+                    c.assign(0x4F)                          # 机身上的键：没有设置
+                    c.assign(SELECT, 2 + icon)
+                    c.call(0x065F7A9C)                      # 重画取景画面以前，看每个图标的状态
+                    self.assertEqual([c.r8(at + 2) for at in range(0x08A74AF4, 0x08A74D9C, 8) if c.r16(at) == 0x1126 + icon], [state])
+                    c.write(SCRATCH + 0xB000, struct.pack("<12H", *[0] * 8, 0x1126 + icon, 0, 0, 0))
+                    c.call(0x06835038, SCRATCH + 0xB000, 0)         # 点中了这个图标
+                    self.assertEqual(([*c.opened], c.r32(c.STATE)), opens)
+                    self.assertEqual(c.look(style), None if state == 4 else before)
+                    c.opened.clear()
+
+    def test_the_other_functions_are_left_alone(self):
+        """别的功能，开不开我们的 LUT 都一样：打开什么、界面停在哪里、原厂的内存变成什么样。
+        “LUT查看助手”的 HDMI、SDI 两项（0xB3、0x10C）和“LUT选择”在同一处问格调，不能跟着放行。
+        “触摸AE”和“亮度点测光表”（0x40、0xF7）要成像在跑才走得完，不在这里比。"""
+        for style, number in ((0, self.ANY), (V_LOG, RESTORE)):
+            off, on = Body({"color.on": 0, "color.lut": number}), Body({"color.lut": number})
+            items = {off.r16(at) for at in range(off.ITEMS, off.ITEMS + 95 * 8, 8)}
+            self.assertLessEqual({SELECT, 0xB2, 0xB3}, items)
+            opened = 0
+            for item in sorted(items - {SELECT, 0x40, 0xF7} | {0x10C}):
+                seen = []
+                for c in (off, on):
+                    c.fresh().look(style)
+                    c.assign(item)
+                    seen.append((c.fn(), c.read(0x08A00000, 0x300000)))
+                self.assertTrue(seen[0] == seen[1], (hex(style), hex(item), seen[0][0], seen[1][0]))
+                opened += seen[0][0] != self.NOTHING
+                if item in (0xB3, 0x10C):
+                    self.assertEqual(seen[1][0], ([(0x12, item)], Body.LIST) if style == V_LOG else self.NOTHING)
+            self.assertGreater(opened, 10)                  # 真的打开了十几种
+
+    def test_it_can_be_assigned_in_every_style(self):
+        """“Fn按钮设置”里，“LUT选择”哪种格调都选得到（状态 4），和 LUT 开关也没有关系：原厂在那里只看相机有没有 V-Log。"""
+        for on in (0, 1):
+            c = Body({"color.on": on, "color.lut": self.ANY})
+            for style in range(0x18):
+                c.fresh().look(style)
+                c.call(0x0668F212, 0)                       # 打开“Fn按钮设置”，准备能选的功能
+                self.assertEqual([c.r8(at + 2) for at in range(c.ITEMS, c.ITEMS + 95 * 8, 8) if c.r16(at) == SELECT], [4], (on, hex(style)))
+
+    def test_taken_before_it_is_let_through(self):
+        """先接下打开列表的那一步，再放行；撤的时候反过来。不管停在哪里，都不会放行了却没有人接。"""
+        c, order = camera({"color.on": 0, "color.lut": 1}), []
+        c.on_write([(at & ~7 | alias, (at & ~7 | alias) + 8) for at in (ASKING, OPENING) for alias in (0, ALIAS)], lambda _, at, __: order.append(at & ~7))
+        turn(c, "color.on", times=1)
+        self.assertEqual(list(dict.fromkeys(order)), [OPENING & ~7, ASKING & ~7])
+        order.clear()
+        c.key(LEFT)
+        self.assertEqual(list(dict.fromkeys(order)), [ASKING & ~7, OPENING & ~7])
 
 
 # 设置文件里的编号。别人的卡上已经存着这些：只能往后添，改了哪一个，他们选的就变成另一个

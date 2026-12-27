@@ -23,7 +23,7 @@ void main_entry(LoaderTable *table) {
     table->on_event = ui_on_event;
     table->on_touch = ui_on_touch;
     table->on_raw = ui_on_raw;
-    table->on_fn_lut = ui_on_fn;
+    table->on_fn_lut = 0; /* 到这里时原厂的列表已经打开，太晚了，见 input.c 的 ui_on_fn() */
     table->on_jpeg = 0; /* 相机拍照不经过这里，LUT 走图像处理硬件，见 lut.c */
     table->on_key = 0;
     table->on_style_gate = 0;

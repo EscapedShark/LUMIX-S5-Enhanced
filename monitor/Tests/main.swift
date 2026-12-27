@@ -404,6 +404,8 @@ await check("录像和对焦") {
 /// 问过几次在不在录。
 func looks(_ camera: FakeCamera) -> Int { camera.count(0x9414, 0x1200_0013) }
 
+let unseen = LiveSession.News.failed(.record(true), "没有看到相机录起来，看一眼它的屏幕")
+
 await check("问状态时相机正忙") {
     let camera = FakeCamera()
     camera.busyState = .max
@@ -418,16 +420,167 @@ await check("问状态时相机正忙") {
         let n = looks(starting)
         await wait { looks(starting) > n + 6 }
         starting.deaf = []
+    }) { $0.news.last == unseen }
+    return [("过一会儿再问", error == nil && seen.news.contains(.rolling)), ("刚按过录像时不肯说，不算", after.news == [.recording(false), .recording(true), .recording(false), unseen])]
+}
+
+await check("录像状态不只是和否") {
+    /// 相机先照平常的答，再有一阵都答 status，然后又照平常的。返回说过什么。
+    func told(_ recording: Bool, _ status: UInt16) async -> [LiveSession.News] {
+        let camera = FakeCamera()
+        camera.recording = recording
+        let (seen, _) = await run(camera, { _, _ in
+            for now in [nil, status, nil] {
+                camera.status = now
+                let n = looks(camera)
+                await wait { looks(camera) >= n + 3 }
+            }
+        }) { _ in true }
+        return seen.news
+    }
+    var wrong: [UInt16] = []                                    // 回放、降噪、菜单：都不是在录
+    for status: UInt16 in [0, 2, 3, 4, 5, 9] where await told(false, status) != [.recording(false)] { wrong.append(status) }
+    let slider = await told(true, 3), known = await told(true, 1), ended = await told(true, 4)
+
+    let shot = FakeCamera()                                     // 按了快门，先对焦再拍，这一阵答的是 3：照片存好了照样说
+    let (f, _) = await run(shot, { session, seen in
+        await wait { !seen.pictures.isEmpty }
+        session.ask(.shoot)
+        await wait { shot.shots == 1 }
+        for now: UInt16? in [3, nil] {
+            shot.status = now
+            let n = looks(shot)
+            await wait { looks(shot) >= n + 3 }
+        }
+        session.ask(.notice(saved))
+    }) { $0.news.contains(.shot) }
+
+    let camera = pictured(), monitor = await Monitor.live(camera, 0.1)  // 界面上：菜单开着、在回放，不说在录，也按得了快门
+    var red = false
+    for status: UInt16 in [3, 4] {
+        camera.status = status
+        let n = looks(camera)
+        await wait { red = red || monitor.recording; return looks(camera) >= n + 3 }
+    }
+    monitor.shoot()
+    await wait { camera.shots == 1 }
+    monitor.gone()
+    return [("没有在录的，都不说在录：\(wrong)", wrong.isEmpty), ("录着时调感光度，还在录", slider == [.rolling] && known == [.rolling]),
+            ("回放就是停了", ended == [.rolling, .recording(false), .recording(true)]), ("拍照的时候也不是在录", f.news == [.recording(false), .shot]),
+            ("界面上也一样", !red && camera.shots == 1)]
+}
+
+await check("看不出在不在录") {
+    func isLook(_ command: PTPCommand) -> Bool { command.code == 0x9414 && command.parameters.first == 0x1200_0013 }
+    let menu = FakeCamera(), slider = FakeCamera(), covered = FakeCamera(), later = FakeCamera(), doubt = FakeCamera()
+    var quiet = false
+    menu.status = 3                                             // 接上时相机就开着菜单：不知道就不说，照样取画面，退出来就知道了
+    let (a, _) = await run(menu, { _, seen in
+        await wait { looks(menu) >= 4 && seen.pictures.count > 3 }
+        quiet = seen.news.isEmpty
+        menu.status = nil
+    }) { !$0.news.isEmpty }
+
+    slider.recording = true                                     // 录着时滑条开着，按停止：马上就停，不等看清楚。停了以后还是没有在录
+    let (b, _) = await run(slider, { session, seen in
+        await wait { seen.news == [.rolling] }
+        slider.status = 3
+        let n = looks(slider)
+        await wait { looks(slider) >= n + 2 }
+        session.ask(.record(false))
+        await wait { !slider.recording }
+        try? await Task.sleep(for: .seconds(3 * quick))
+        slider.status = nil
+        let m = looks(slider)
+        await wait { looks(slider) >= m + 2 }
+    }) { _ in true }
+    let asked = slider.log.prefix { $0.code != 0x940C }.reversed().prefix(while: isLook).count
+
+    covered.status = 3                                          // 菜单一直开着，相机答应了开始，其实没有录：过一会儿就不说在录了，只说一次。后来看见在录，不知道从什么时候起
+    let (c, _) = await run(covered, { session, seen in
+        await wait { looks(covered) >= 2 }
+        session.ask(.record(true))
+        await wait { covered.recording }
+        covered.recording = false
+        await wait { seen.failed }
+        let n = looks(covered)
+        await wait { looks(covered) >= n + 3 }
+        covered.recording = true
+        covered.status = nil
+    }) { $0.news.last == .rolling }
+
+    let (d, _) = await run(later, { session, seen in            // 见过它在录，后来才打开滑条：过多久都还在录
+        await wait { !seen.pictures.isEmpty }
+        session.ask(.record(true))
+        await wait { later.log.drop { $0.code != 0x940C }.filter(isLook).count >= 2 }
+        later.status = 3
+        let n = looks(later)
+        await wait { looks(later) >= n + 5 }
+    }) { _ in true }
+
+    let (e, _) = await run(doubt, { session, seen in            // 开始没有等到回音，相机其实录起来了，又看不出来，这时要停：照样停
+        await wait { !seen.pictures.isEmpty }
+        doubt.status = 3
+        doubt.mute = [0x940C]
+        session.ask(.record(true))
+        await wait { seen.failed }
+        doubt.mute = []
+        session.ask(.record(false))
+    }) { _ in !doubt.recording && recordStops(doubt) > 0 }
+
+    let under = FakeCamera(), perhaps = LiveSession.News.failed(.record(true), "开始录像没有成功，也可能已经在录了，看一眼相机的屏幕")
+    under.status = 3                                            // 滑条先开着，再按开始：录是录了，可是看不出来。再按一次，相机不肯，不能说成一定没有录
+    let (f, _) = await run(under, { session, seen in
+        for said in [unseen, perhaps] {
+            session.ask(.record(true))
+            await wait { seen.news.last == said }
+        }
+        under.status = nil
+    }) { $0.news.last == .rolling }
+
+    let sudden = FakeCamera()                                   // 刚知道没有在录，机身上就开始了，又给盖住：这时按开始，相机不肯，也一样不能说死
+    let (g, _) = await run(sudden, pace: LiveSession.Pace(second: 0.5), { session, seen in
+        await wait { seen.news == [.recording(false)] }
+        sudden.recording = true
+        sudden.status = 3
+        session.ask(.record(true))
+    }) { $0.failed }
+
+    let late = FakeCamera(), slow = LiveSession.Pace(second: 0.5)       // 按了开始，过了那一阵还没有再问，就按停止：停得下来，就不说没有录起来
+    late.status = 3
+    let (h, _) = await run(late, pace: slow, { session, seen in
+        await wait { !seen.pictures.isEmpty }
+        session.ask(.record(true))
+        await wait { seen.news.last == .recording(true) }
+        try? await Task.sleep(for: .seconds(slow.settle + 0.25 * slow.state))
+        session.ask(.record(false))
     }) { $0.news.last == .recording(false) }
-    return [("过一会儿再问", error == nil && seen.news.contains(.rolling)), ("刚按过录像时不肯说，不算", after.news == [.recording(false), .recording(true), .recording(false)])]
+
+    let camera = pictured(), monitor = await Monitor.live(camera, 0.2)  // 界面上：红框收起来，说一声，还能再按
+    camera.status = 3
+    monitor.toggleRecording()
+    await wait { monitor.recording && camera.recording }
+    camera.recording = false
+    await wait { monitor.message != nil }
+    let honest = monitor.message == "没有看到相机录起来，看一眼它的屏幕" && !monitor.recording && monitor.recordingSince == nil && !monitor.switching
+    monitor.gone()
+    return [("刚接上时不知道就不说", quiet && a.news == [.recording(false)]),
+            ("停止不用等", asked == 1 && recordStops(slider) == 1 && b.news == [.rolling, .recording(false)]),
+            ("没有看到它录起来，就不说在录", c.news == [.recording(true), .recording(false), unseen, .rolling] && recordStarts(covered) == 1),
+            ("见过在录就还在录", d.news == [.recording(false), .recording(true)]),
+            ("说不定在录，就照停", recordStarts(doubt) == 1 && e.news.last == .recording(false)),
+            ("再按时相机不肯，说也可能在录", under.recording && f.news == [.recording(true), .recording(false), unseen, perhaps, .rolling]),
+            ("机身上刚开始录，也这样说", g.news == [.recording(false), perhaps] && recordStarts(sudden) == 1),
+            ("停得下来，就不说没有录起来", !late.recording && h.news == [.recording(true), .recording(false)] && recordStops(late) == 1), ("界面上也一样", honest)]
 }
 
 await check("录像没有成功") {
     let refused = FakeCamera(), quiet = FakeCamera(), shaky = FakeCamera(), no = LiveSession.News.failed(.record(true), "开始录像没有成功")
     refused.deaf = [0x940C]
+    quiet.lag = 60                                              // 相机答应了，可是一直说没有在录（例如卡满了）：过一会儿要改回来，再说一声
     let (a, _) = await run(refused, { session, seen in await wait { !seen.pictures.isEmpty }; session.ask(.record(true)) }) { $0.news.contains(no) }
-    let back: [LiveSession.News] = [.recording(true), .recording(false)]        // 相机答应了，其实没有录起来（例如卡满了）：过一会儿要改回来
-    let (b, _) = await run(quiet, { session, seen in await wait { !seen.pictures.isEmpty }; session.ask(.record(true)); await wait { quiet.recording }; quiet.recording = false }) { $0.news.suffix(2) == back }
+    let back: [LiveSession.News] = [.recording(true), .recording(false), unseen]
+    let (b, _) = await run(quiet, { session, seen in await wait { !seen.pictures.isEmpty }; session.ask(.record(true)) }) { $0.news.suffix(3) == back }
     // 前一件事正好碰上连线出错，后面排着的录像不能丢。
     let (_, c) = await run(shaky, { session, seen in
         await wait { !seen.pictures.isEmpty }
@@ -447,7 +600,7 @@ await check("录像没有成功") {
         stuck.lag = 0.4
         session.ask(.record(false))
     }) { $0.news.count == 5 }
-    return [("告诉用户", a.news.contains(no) && !a.news.contains(.recording(true))), ("改回没有录", b.news.suffix(2) == back), ("排着的不丢", c == nil && shaky.recording),
+    return [("告诉用户", a.news.contains(no) && !a.news.contains(.recording(true))), ("改回没有录", b.news.suffix(3) == back), ("排着的不丢", c == nil && shaky.recording),
             ("停不下来，不当成又开始了", d.news == [.recording(false), .recording(true), .recording(false), .rolling, .recording(false)])]
 }
 
@@ -779,6 +932,26 @@ await check("上一次对焦还没有完") {
     let pressed = await then(shot, .shoot) { shot.shots == 1 }, returned = await then(back, .giveBackArea) { back.settings[area] == 6 }
     return [("对完了再补上", slow.sharp == [[400, 400]] && slow.points.count == 1 && !a.failed), ("等的时候画面不停", a.pictures.count >= before + 12), ("记下等了多久", a.notes.contains { $0.contains("相机才答应对焦") }),
             ("连线出错也补上", !b.failed), ("按了快门就不补了", pressed), ("还了对焦区域就不补了", returned)]
+}
+
+await check("看不出在不在录，就不还对焦区域") {
+    /// 上一次借了还没有还，接上以后又走。sudden：先看到没有在录，机身上刚按了开始，就盖住了。deaf：走的时候连问都问不到。
+    func leave(recording: Bool, status: UInt16?, sudden: Bool = false, deaf: Bool = false) async -> UInt16? {
+        let camera = FakeCamera()
+        camera.settings[area] = 1
+        let now = { camera.recording = recording; camera.status = status }
+        if !sudden { now() }
+        _ = await run(camera, areaBefore: 6, { _, seen in
+            if sudden { await wait { seen.news == [.recording(false)] } }
+            now()
+            await wait { looks(camera) >= 2 }
+            if deaf { camera.deaf = [0x9414] }
+        }) { $0.pictures.count > 3 }
+        return camera.settings[area]
+    }
+    let rolling = await leave(recording: true, status: 3), idle = await leave(recording: false, status: 3), sudden = await leave(recording: true, status: 3, sudden: true)
+    let playing = await leave(recording: false, status: 4), never = await leave(recording: true, status: 3, deaf: true)
+    return [("录着，看不出来", rolling == 1), ("没有录，看不出来", idle == 1), ("刚录起来就看不出来了", sudden == 1), ("看得出没有在录，就还", playing == 6), ("一直不知道，走时又问不到", never == 1)]
 }
 
 await check("对焦区域还给相机") {

@@ -31,6 +31,7 @@ static uint32_t g_now;
 
 static struct {
     int32_t w, h;               /* 这一帧的大小 */
+    int32_t half;               /* 1：放到表面上时纵向压一半；平常是 0 */
     uint32_t image;             /* 常驻图，0 为没有 */
     int32_t image_w, image_h;
     bool drawn;                 /* 图里是上一帧的完整内容 */
@@ -124,8 +125,8 @@ static uint32_t g_damages;
 static int32_t area(Box b) { return (b.r - b.l) * (b.b - b.t); }
 
 static bool add_damage(const Command *c) {
-    /* 左右按偶数像素取整：一次写两个像素。 */
-    Box b = { max32(0, c->x) & ~1, max32(0, c->y), min32(s.w, (c->x + c->w + 1) & ~1), min32(s.h, c->y + c->h) };
+    /* 左右按偶数像素取整：一次写两个像素。压一半时上下也取偶数行：要平均的两行总在同一块里，局部重画才和整屏重画一样。 */
+    Box b = { max32(0, c->x) & ~1, max32(0, c->y) & ~s.half, min32(s.w, (c->x + c->w + 1) & ~1), min32(s.h, (c->y + c->h + s.half) & ~s.half) };
     if (b.l >= b.r || b.t >= b.b) return true;
     for (uint32_t i = 0; i < g_damages;) {
         Box a = g_damage[i], u = { min32(a.l, b.l), min32(a.t, b.t), max32(a.r, b.r), max32(a.b, b.b) };
@@ -150,8 +151,11 @@ static bool same(const Command *a, const Command *b) {
     return *p == *q;
 }
 
-#define STRIP_ROWS 16
+#define STRIP_ROWS 16           /* 要是偶数，见 add_damage() */
 #define STRIP_PIXELS (1024 * STRIP_ROWS)
+
+/* 这么宽的一块，一次画几行。 */
+static int32_t strip_rows(int32_t w) { return STRIP_PIXELS / w & ~s.half; }
 
 /* 按顺序比较两帧的记录，多出、消失或改变的都算损坏区域。漏配只会多画，不会画错。
  * 返回 false：局部重画不比整帧便宜。 */
@@ -184,7 +188,7 @@ static bool find_damage(void) {
         if (!add_damage(b++)) return false;
     int32_t uploads = 0, pixels = 0;
     for (uint32_t i = 0; i < g_damages; ++i) {
-        int32_t rows = STRIP_PIXELS / (g_damage[i].r - g_damage[i].l), h = g_damage[i].b - g_damage[i].t;
+        int32_t rows = strip_rows(g_damage[i].r - g_damage[i].l), h = g_damage[i].b - g_damage[i].t;
         uploads += (h + rows - 1) / rows;
         pixels += area(g_damage[i]);
     }
@@ -299,6 +303,22 @@ static void raster(int32_t x, int32_t y, int32_t w, int32_t h) {
     }
 }
 
+/* 条带里每两行平均成一行，就地收紧，返回剩下几行。条带自下而上，从头数的两行就是画面上挨着的两行。
+ * 一次算两个像素：相同的位，加上不同的位的一半；掩码去掉每个通道的最低位，免得移进旁边的通道。 */
+static NOINLINE int32_t squeeze(int32_t w, int32_t h) {
+    pair *to = (pair *)(void *)g_strip;
+    const pair *a = to;
+    for (int32_t y = 0; y < h; y += 2) {
+        const pair *b = a + w / 2;
+        for (int32_t n = w / 2; n; --n) {
+            uint32_t p = *a++, q = *b++;
+            *to++ = (p & q) + (((p ^ q) & 0xF7DEF7DEu) >> 1);
+        }
+        a = b;
+    }
+    return h / 2;
+}
+
 /* ---- 交给原厂图形驱动 ---- */
 
 enum { VG_RGB565 = 3, VG_NO_SMOOTHING = 1, VG_CLEAR_COLOR = 0x1121, VG_OUT_OF_MEMORY = 0x1002, VG_NO_CONTEXT = 0x1007 };
@@ -349,11 +369,14 @@ static bool upload(int32_t x, int32_t y, int32_t w, int32_t h) {
     return succeeded(e);
 }
 
+/* 这一帧放到表面上有多高。 */
+static int32_t tall(void) { return s.h >> s.half; }
+
 /* 把整图贴到表面。 */
 static bool blit(int32_t base) {
     uint32_t e;
     do {
-        stock_vg_set_pixels(0, base, s.image, 0, 0, s.w, s.h);
+        stock_vg_set_pixels(0, base, s.image, 0, 0, s.w, tall());
         e = vg_error();
     } while (make_room(e));
     return succeeded(e);
@@ -377,39 +400,42 @@ static bool write_strip(int32_t x, int32_t y, int32_t w, int32_t h) {
 static bool paint(Box b, int32_t rows, bool to_image, int32_t base) {
     int32_t w = b.r - b.l;
     for (int32_t y = b.t; y < b.b; y += rows) {
-        int32_t h = min32(rows, b.b - y), vg_y = s.h - y - h;
+        int32_t h = min32(rows, b.b - y);
         raster(b.l, y, w, h);
-        cache_flush(g_strip, (uint32_t)(w * h) * 2u);
-        if (!(to_image ? upload(b.l, vg_y, w, h) : write_strip(b.l, base + vg_y, w, h))) return false;
+        int32_t vg_y = (s.h - y - h) >> s.half, kept = s.half ? squeeze(w, h) : h;
+        cache_flush(g_strip, (uint32_t)(w * kept) * 2u);
+        if (!(to_image ? upload(b.l, vg_y, w, kept) : write_strip(b.l, base + vg_y, w, kept))) return false;
     }
     return true;
 }
 
-/* 表面可能比菜单画面大（后屏只显示左上角 960x640），多出来的部分涂成背景色。 */
+/* 表面可能比菜单画面大（后屏只显示左上角 960x640，压一半时只用上半），多出来的部分涂成背景色。 */
 static void fill_rest(int32_t surface_w, int32_t surface_h) {
-    if (s.w >= surface_w && s.h >= surface_h) return;
+    int32_t h = tall();
+    if (s.w >= surface_w && h >= surface_h) return;
     static const uint32_t back[4] = { 0x3D008081, 0x3D40C0C1, 0x3D008081, 0x3F800000 }; /* INK_BACK 经 RGB565 之后的 8、12、8 */
     stock_vg_setfv(VG_CLEAR_COLOR, 4, back);
-    if (s.h < surface_h) stock_vg_clear(0, 0, surface_w, surface_h - s.h);
-    if (s.w < surface_w) stock_vg_clear(s.w, surface_h - s.h, surface_w - s.w, s.h);
+    if (h < surface_h) stock_vg_clear(0, 0, surface_w, surface_h - h);
+    if (s.w < surface_w) stock_vg_clear(s.w, surface_h - h, surface_w - s.w, h);
     /* 放回初始的全透明：原厂在 0x07292822 处不设颜色就清屏，留着我们的底色会盖住它的画面。 */
     static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
     stock_vg_setfv(VG_CLEAR_COLOR, 4, none);
 }
 
-bool canvas_show(int32_t surface_w, int32_t surface_h) {
-    int32_t base = surface_h - s.h;
+bool canvas_show(int32_t surface_w, int32_t surface_h, bool half) {
+    s.half = half;
+    int32_t h = tall(), base = surface_h - h;
     fill_rest(surface_w, surface_h);
-    if (s.image && (s.image_w != s.w || s.image_h != s.h)) drop_image();
+    if (s.image && (s.image_w != s.w || s.image_h != h)) drop_image();
     (void)vg_error(); /* 之前没人读的错误与这一帧无关 */
     if (!s.image) {
         if (s.wait) {
             s.wait--;
         } else {
-            do s.image = stock_vg_create_image(VG_RGB565, s.w, s.h, VG_NO_SMOOTHING);
+            do s.image = stock_vg_create_image(VG_RGB565, s.w, h, VG_NO_SMOOTHING);
             while (!s.image && make_room(vg_error()));
             s.image_w = s.w;
-            s.image_h = s.h;
+            s.image_h = h;
             s.drawn = false;
             if (!s.image) {
                 image_refused();
@@ -421,7 +447,7 @@ bool canvas_show(int32_t surface_w, int32_t surface_h) {
     if (s.image) {
         bool ok = true;
         if (s.drawn && find_damage()) {
-            for (uint32_t i = 0; ok && i < g_damages; ++i) ok = paint(g_damage[i], STRIP_PIXELS / (g_damage[i].r - g_damage[i].l), true, 0);
+            for (uint32_t i = 0; ok && i < g_damages; ++i) ok = paint(g_damage[i], strip_rows(g_damage[i].r - g_damage[i].l), true, 0);
         } else {
             ok = paint(whole, STRIP_ROWS, true, 0);
         }
@@ -439,10 +465,10 @@ bool canvas_show(int32_t surface_w, int32_t surface_h) {
 }
 
 bool canvas_repeat(int32_t surface_w, int32_t surface_h) {
-    if (!s.image || !s.drawn || s.image_w != s.w || s.image_h != s.h) return false;
+    if (!s.image || !s.drawn || s.image_w != s.w || s.image_h != tall()) return false;
     fill_rest(surface_w, surface_h);
     (void)vg_error();
-    if (blit(surface_h - s.h)) return true;
+    if (blit(surface_h - tall())) return true;
     s.drawn = false;
     return false;
 }

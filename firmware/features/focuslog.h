@@ -1,6 +1,6 @@
 #pragma once
 /* 对焦记录（测试用）：录像时每帧记下原厂读到的、算出来的和我们判断的，留在内存里。只看，不碰镜头，也不写卡。
- * 关机再开还在，取出电池才没有。用 ./s5 cam 读出来，每一位是什么见 focuslog.def，tools/focuslog.py 照着解。 */
+ * 关机再开还在，取出电池、关机约 12 小时以后就没有了。用 ./s5 cam 读出来，每一位是什么见 focuslog.def，tools/focuslog.py 照着解。 */
 #include "defs.h"
 
 /* 下面三个由 focus.c 的钩子调用，说的是这一帧里发生了什么。 */

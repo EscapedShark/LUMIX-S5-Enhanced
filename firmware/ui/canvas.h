@@ -19,8 +19,9 @@ void canvas_text(int32_t x, int32_t y, const char *utf8, uint16_t ink);
 int32_t text_width(const char *utf8);
 const char *text_next(const char *utf8, uint32_t *code);    /* 取一个字，返回下一个字的位置 */
 
-/* 画到表面。surface 比画面大的部分填背景色。返回 false：原厂图形驱动没能完整画出来。 */
-bool canvas_show(int32_t surface_w, int32_t surface_h);
+/* 画到表面。surface 比画面大的部分填背景色。返回 false：原厂图形驱动没能完整画出来。
+ * half：屏幕只显示表面的上半，每一行重复一次。画面照旧画好，每两行平均成一行，放在上半。 */
+bool canvas_show(int32_t surface_w, int32_t surface_h, bool half);
 
 /* 内容没变，把上一帧再贴一次。返回 false：贴不了，要重新画。 */
 bool canvas_repeat(int32_t surface_w, int32_t surface_h);

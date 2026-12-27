@@ -22,9 +22,11 @@ uint8_t lut_step(uint8_t choice, int32_t step); /* 菜单里的下一个，step 
 uint8_t lut_next_series(uint8_t choice);    /* 下一组的第一个，最后一组之后回到第一组 */
 /* 卡上 LUT 的名称，最多 room 个字节，含结尾。没有名称时返回 false。 */
 bool lut_name(uint8_t choice, char *to, uint32_t room);
-bool lut_toggle(void);              /* 暂时看原来的颜色，再调用一次恢复。画面上没有 LUT 时返回 false */
+enum { FN_LUT_SELECT = 0xE7 };       /* Fn 键能设的功能里，“LUT选择”的编号 */
+bool lut_toggle(void);              /* 暂时看原来的颜色，再调用一次恢复。没有我们的 LUT 可切换时返回 false */
 void lut_resume(void);              /* 恢复，除非正在录像。每次开机、菜单开着的时候都要调用 */
 
-/* 代替原厂准备“三维 LUT”这一级参数的函数。由补丁表接入。 */
+/* 都由补丁表接入。前两个代替原厂准备“三维 LUT”这一级参数的函数；后一个是原厂问“LUT选择”现在能不能用时，看格调的那一步。 */
 void lut_photo(const uint8_t *settings, void *out);
 void lut_view(const uint8_t *settings, void *out);
+void lut_key(void);

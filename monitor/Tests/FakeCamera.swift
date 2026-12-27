@@ -27,6 +27,7 @@ final class FakeCamera: PTPPort, @unchecked Sendable {
         var flowing = false                     // 取景打开以后给过画面了，这时才能换尺寸
         var busyEvery = 0                       // 每隔几次说一次“忙”
         var busyState = 0                       // 问录像状态时，头几次说“忙”
+        var status: UInt16?                     // 问录像状态时就这样答，不管在不在录：回放是 2、4，长曝光降噪是 5，菜单、滑条盖着或者正在对焦是 3
         var deaf: Set<UInt16> = []              // 这些命令一概不认
         var failing: Set<UInt16> = []           // 发这些命令时，连线出错
         var mute: Set<UInt16> = []              // 这些命令照做，但是回音丢了
@@ -175,7 +176,7 @@ private extension FakeCamera.State {
         case (0x9414, 0x1200_0013?):
             if busyState > 0 { busyState -= 1; return PTPReply(code: PTPReply.busy) }
             var now = Data()
-            now.add(UInt16(reported ? 1 : 0))
+            now.add(status ?? UInt16(reported ? 1 : 0))
             return reply(0x1200_0013, now)
         case (0x9415, 0x0D80_0011?):
             guard let data, data.count == 16, data.u32(0) == 0x0D80_0011, data.u32(4) == 8, let new = LiveSize(data, at: 8), sizes.contains(new) else { return wrong }

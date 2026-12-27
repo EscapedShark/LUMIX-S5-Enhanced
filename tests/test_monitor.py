@@ -29,7 +29,7 @@ class Protocol(unittest.TestCase):
             done = list(pool.map(share, range(1, self.SHARES + 1)))
         said = "".join(r.stdout for r in done)
         self.assertEqual([r.returncode for r in done], [0] * self.SHARES, said)
-        self.assertGreaterEqual(said.count("通过 "), 67, said)
+        self.assertGreaterEqual(said.count("通过 "), 70, said)
 
 
 class Phone(unittest.TestCase):

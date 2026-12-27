@@ -35,6 +35,7 @@ AT_FN = {at: name for name, at in FN.items()}
 SECTOR = 512
 MS_PER_COMMAND = 2.13                   # 相机实测
 SURFACE_W, SURFACE_H = 1024, 768        # 实测的界面表面大小
+REAR, FINDER, FINDER_120 = 0, 1, 12     # 原厂界面怎样显示在相机自己的屏幕上（gui_panel）：后屏、取景器、每秒 120 帧的取景器
 
 # 菜单按键（原厂按键事件编号，原始状态里的位置）
 UP, DOWN, LEFT, RIGHT, OK, BACK, INFO = 5, 6, 3, 4, 7, 8, 9
@@ -135,6 +136,7 @@ class Camera:
         self.write_fails = False
         self.cut_after_write = None             # 写到第几个字节时断电
         self.on_step = None                     # 见 watch()
+        self.finder_rate = 60                   # 原厂菜单里的“LVF帧率”，关机不变
         self.limit = 5_000_000                  # 一次调用最多运行多少微秒（真实时间），防止死循环；0 不限
         self._power_on(layers, 60_000)
 
@@ -158,10 +160,13 @@ class Camera:
         self.w32(VAR["tick_ms"], self.now)
         for name in ("recording", "play_mode", "gui_paused"):
             self.w8(VAR[name], 0)
+        self.w32(VAR["keys_held"], 0)
+        self.w32(VAR["key_scans"], now // 10)   # 按键任务每 10 毫秒扫一遍
         self.write(VAR["osd_state"], bytes(0x48))
         self.w16(VAR["osd_screen"], 0x1001)
         self.w16(VAR["gui_screen"], 0x1001)
         self.w32(VAR["display"], 1)
+        self.w32(VAR["gui_panel"], REAR)
         self.write(VAR["gui_swap_flags"], b"\0\0")
         self.w32(VAR["gui_sem_inner"], 0x31)
         self.w32(VAR["gui_sem_outer"], 0x32)
@@ -548,8 +553,26 @@ class Camera:
         self.shown[surface] = bytes(self.back[surface])
         self.frames.append((surface, who))
 
+    def panel(self) -> int:
+        """照现在的情形，原厂该用哪种方式显示。"""
+        if self.r32(VAR["display"]) != 2:
+            return REAR
+        return FINDER_120 if self.finder_rate == 120 and not self.r8(VAR["recording"]) else FINDER
+
+    def switch(self, display=None, rate=None, recording=None):
+        """换到另一块屏幕（1 后屏，2 取景器）、换“LVF帧率”、开始或停止录像。屏幕或显示的方式真的变了，原厂才自己请求一次重画。"""
+        before = self.r32(VAR["display"]), self.panel()
+        if display is not None:
+            self.w32(VAR["display"], display)
+        if recording is not None:
+            self.w8(VAR["recording"], recording)
+        self.finder_rate = rate or self.finder_rate
+        if (self.r32(VAR["display"]), self.panel()) != before:
+            self.mail.append("redraw")
+
     def stock_frame(self, surfaces=None):
-        """原厂重画一帧：先画满自己的画面，再交换。"""
+        """原厂重画一帧：先换好显示的方式，画满自己的画面，再交换。"""
+        self.w32(VAR["gui_panel"], self.panel())
         for sf in surfaces or [s for s in self.surfaces if s]:
             w, h = self.size[sf]
             self.back[sf][:] = b"\x55\xAA" * (w * h)
@@ -644,6 +667,7 @@ class Camera:
     # ---- 原厂界面任务 ----
     def raw(self, down=0, up=0, words=()):
         self.level = (self.level | down) & ~up
+        self.w32(VAR["keys_held"], self.level)  # 按键任务先记下按着哪些键，再把这一包交给界面
         s = [self.level, down, 0, up] + [0] * 18
         for i, v in words:
             s[i] = v
@@ -739,3 +763,10 @@ class Camera:
         sw, sh = self.size[sf]
         px = self.shown[sf]
         return b"".join(px[(sh - 1 - y) * sw * 2:(sh - 1 - y) * sw * 2 + 2 * w] for y in range(h))
+
+    def finder(self) -> bytes:
+        """取景器里看到的 1024×768。每秒 120 帧时只有表面的上半，每一行重复一次。"""
+        if self.r32(VAR["gui_panel"]) != FINDER_120:
+            return self.screen(SURFACE_W, SURFACE_H)
+        px, row = self.screen(SURFACE_W, SURFACE_H // 2), 2 * SURFACE_W
+        return b"".join(px[i:i + row] * 2 for i in range(0, len(px), row))

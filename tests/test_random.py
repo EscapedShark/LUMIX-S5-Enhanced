@@ -75,11 +75,11 @@ class Pair:
             at = r.choice((60, 300, 650, 780, 920)), r.randrange(0, 640)
             self.both(f"点 {at}", lambda c: c.tap(*at))
         elif x < 0.84:
-            to = r.choice((1, 2))
-            self.both(f"显示 {to}", lambda c: (c.w32(VAR["display"], to), c.run(300)))
+            to, rate = r.choice(((1, 60), (2, 60), (2, 120)))
+            self.both(f"显示 {to}，每秒 {rate} 帧", lambda c: (c.switch(to, rate), c.run(300)))
         elif x < 0.88:
             on = r.random() < 0.4
-            self.both(f"录像 {on}", lambda c: c.w8(VAR["recording"], on))
+            self.both(f"录像 {on}", lambda c: c.switch(recording=on))
         elif x < 0.92:
             bits = r.choice((HALF_PRESS, FULL_PRESS))
             self.both("快门", lambda c: (c.shutter(bits), c.shutter_up()))
@@ -114,11 +114,10 @@ class Random(unittest.TestCase):
                 if state[0]["view"] == OFF:
                     self.assertFalse(a.hooked() or b.hooked(), p.log)
                 else:
-                    evf = a.r32(VAR["display"]) == 2
-                    size = (1024, 768) if evf else (960, 640)
-                    self.assertTrue(a.screen(*size) == b.screen(*size), p.log)
+                    self.assertEqual(a.r32(VAR["gui_panel"]), a.panel(), p.log)
+                    self.assertTrue(a.shown == b.shown, p.log)
         p.calm()
-        p.both("收尾", lambda c: (c.w8(VAR["recording"], 0), c.w32(VAR["display"], 1)))
+        p.both("收尾", lambda c: c.switch(1, recording=0))
         if a.ui()["view"] != OFF:
             p.both("快门", lambda c: (c.shutter(), c.shutter_up()))
         for _ in range(2):

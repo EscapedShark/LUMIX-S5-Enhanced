@@ -44,6 +44,7 @@ FUNCTIONS = (
     ("settings_review", 0x0645CED6, "2de9fe4f", "void", "void", "重新评估全部设置：哪些能用，最终生效的是什么。原厂每改一项都会调用"),
     ("quality_row", 0x066B2848, "0146d748", "const uint32_t *", "uint32_t quality", "录像规格表里的这一行，10 个字：[1] 录制格式，6 为 MOV；[5] 码率；[6] 0 为 ALL-I"),
     ("quality_text", 0x073331EC, "70b50646", "uint32_t", "uint32_t quality, const void *table, uint32_t column", "画质详情里某一格写什么，返回文字编号。第 2 格是码率"),
+    ("view_rate_ready", 0x066642CC, "70b5df4d", "uint32_t", "void", "换到另一种取景时每帧问一次：1 帧率已经对了，可以往下走；0 刚请传感器换，或者还没有换好"),
     ("full_frame", 0x06458F4C, "70b580b2", "uint32_t", "uint32_t quality", "这种录像规格能不能用全画幅"),
     ("slow_quick", 0x066B26E6, "2b490020", "uint32_t", "void", "非 0：在慢动作、快动作的档位"),
     ("encoder_settings", 0x065AF25C, "b0f5805f", "const uint32_t *", "uint32_t mode", "这种编码的参数，29 个字。mode 是录制器内部的编号"),
@@ -77,6 +78,8 @@ FUNCTIONS = (
     ("after_focus", 0x067080B4, "2de9f041", "void", "void", "每帧的对焦做完以后接着的一步，管半按快门走到哪里了。不管这时对焦的是哪种方式，每帧都有"),
 
     ("lut_stage", 0x065251C0, "2de9f041", "void", "const uint8_t *settings, void *out", "准备图像处理里“三维 LUT”这一级的参数。settings 是这一帧的全部设置，[8] 为照片格调，[0x28] 为创意滤镜"),
+    ("is_vlog", 0x066B943C, "10b50024", "uint32_t", "uint32_t kind, uint32_t style", "kind 0：这个格调是不是 V-Log，只认 0x0A。非 0 时问的是 HLG，只认 0x11"),
+    ("open_item", 0x066BDDF4, "70b50d46", "void", "uint32_t kind, uint32_t item", "打开一项设置的列表：给界面一个事件 0x0F000003，带着这两个参数。松开 Fn 键时 kind 是 0x12，item 是功能的编号"),
 
     ("card_remount", 0x06427E60, "2de9fe43", "uint32_t", "uint32_t slot, uint32_t mode", "重新挂载存储卡，mode 2 为进入回放。0 为成功"),
 )
@@ -85,6 +88,8 @@ VARIABLES = (
     # 名称, 地址, 类型, 说明
     ("tick_ms", 0x08AB6394, "uint32_t", "毫秒时钟，每次开机从 0 开始"),
     ("recording", 0x0B3939D8, "uint8_t", "非 0：正在录像"),
+    ("keys_held", 0x08E20FCC, "uint32_t", "按着的键，和原始按键状态的第 0 个字一样，按键任务每扫一遍就更新"),
+    ("key_scans", 0x08AA81C4, "uint32_t", "按键任务扫过几遍，每次开机从 0 开始；一遍开始时就加 1"),
     ("display", 0x08C98790, "uint32_t", "1 后屏，2 取景器"),
     ("display_fallback", 0x08A9D664, "uint32_t", "display 为 0 时参考：1 取景器"),
     ("osd_state", 0x0B392E90, "uint8_t[0x48]", "[0..2]、[0x43..0x44] 和 +4 的半字非 0：原厂菜单或快捷菜单打开"),
@@ -92,7 +97,8 @@ VARIABLES = (
     ("gui_screen", 0x08A9288C, "uint16_t", "界面编号，0x1001 为取景画面"),
     ("play_mode", 0x08AA0CA7, "uint8_t", "2 为回放"),
     ("gui_swap_flags", 0x0B14BFAA, "uint8_t[2]", "两层的待交换标记"),
-    ("gui_layers", 0x0B352DE8, "uint32_t[2][14]", "两层的描述，[i][11] 为表面对象"),
+    ("gui_layers", 0x0B352DE8, "uint32_t[2][14]", "两层的描述，[i][11] 为表面对象。第 0 层是相机自己的屏幕，第 1 层是 HDMI"),
+    ("gui_panel", 0x0B14BFC8, "uint32_t", "第 0 层现在怎样显示：0 后屏，1 取景器，12 每秒 120 帧的取景器。原厂每次重画，先换好它再画"),
     ("gui_paused", 0x08AB4528, "uint8_t", "非 0：原厂暂停绘制"),
     ("gui_sem_inner", 0x06F496DC, "uint32_t", "绘制锁的两个信号量，按取得顺序"),
     ("gui_sem_outer", 0x06F496E0, "uint32_t", ""),
@@ -153,6 +159,10 @@ VARIABLES = (
     ("card_driver", 0x08AA702C, "uint32_t[2]", "两个卡槽的驱动函数表"),
     ("view_requests", 0x08AABA48, "uint32_t[20]", "谁在请求取景：0 没有，1 正在用，2 要求重新套用一次；第 0 个为平常的取景"),
     ("view_switching", 0x08AABA34, "uint32_t", "非 0：正在切换取景模式"),
+    ("sensor_rate", 0x08AB1708, "uint32_t", "曝光那边现在按哪种帧率算，编号：8 是 60 帧，0x0A 是 120"),
+    ("rate_stage", 0x08AB1728, "uint32_t", "曝光那边换帧率换到哪一步：0 没有在换，4 等镜头回话，5 到 7 是接下来以后的收尾。做别的事时是别的数"),
+    ("rate_marks", 0x08AB17A4, "uint8_t[4]", "请曝光那边换帧率时一起给的：[2] 1 为录像，[3] 1 为换到对焦用的读法"),
+    ("rate_request", 0x08AB17B4, "uint32_t", "请曝光那边换到哪种帧率，另一套编号：6 是 120 帧。做完了它自己清成 0"),
     ("imaging", 0x090C9408, "uint8_t[0x190]", "成像设置：[0xA6] 非 0 为录像档位；[0xB3] 图像区域，0 全画幅、1 逐像素、2 APS-C；[0x187] 录像帧率；[0x18A] 录像尺寸"),
     ("crop_now", 0x08AB1694, "uint32_t[2]", "现在的裁切：宽、高"),
     ("encoder_4k48", 0x06A09130, "uint32_t[29]", "4K 47.95p 10bit 200M 的编码参数"),
